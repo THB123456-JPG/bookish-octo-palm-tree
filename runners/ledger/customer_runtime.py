@@ -127,7 +127,7 @@ class CustomerRuntime:
         if changed and stage:
             self.r.send_html(cid, '⚠️ %s：未下发 %s，群押金 %sU%s。' % (
                 '押金风险预警' if stage == 2 else '押金80%提醒',
-                ' ＋ '.join(f'{value}{unit}' for unit,value in balances.items()), deposit,
+                ' ＋ '.join(f'{value}{C._currency_label(unit)}' for unit,value in balances.items()), deposit,
                 f'（人民币部分按当前汇率{rate}折算比较）' if 'RMB' in balances else ''))
 
     def can_record(self, cid, uid):
@@ -146,7 +146,7 @@ class CustomerRuntime:
         if original is None:
             return False
         try:
-            parsed = C._parse_entry(text)
+            parsed = C._parse_entry(text, u_mode=self.r.store.settlement_unit(cid) == 'RMB')
         except ValueError:
             return False
         if parsed is None or parsed[1] == 0:

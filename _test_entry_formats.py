@@ -89,7 +89,11 @@ class EntryFormatsTests(unittest.TestCase):
         self.assertEqual((e.rate, e.fee_percent, e.net_amount), tuple(map(Decimal, ('8', '12', '110'))))
         self.assertEqual(self.st.get_settings(-1001), (Decimal('10'), Decimal('10')))
         self.assertEqual(self.st.get_user_settings(-1001, 222), (Decimal('8'), Decimal('3')))
-        self.assertIn('费率12%', format_bill(self.st, -1001))
+        for mode in ('compact', 'detailed'):
+            self.st.set_ledger_view_mode(-1001, mode)
+            bill = format_bill(self.st, -1001)
+            self.assertNotIn('（费率', bill)
+            self.assertIn('费率：10%', bill)
 
     def test_usdt_conversion_never_charges_income_fee_and_keeps_snapshots(self):
         self.send('设置汇率 @aaaa 8')
@@ -289,7 +293,7 @@ class EntryFormatsTests(unittest.TestCase):
         section = bill.split('入款分类：', 1)[1].split('--------------------------------', 1)[0]
         self.assertEqual(section.strip().splitlines(), ['老板(3笔) 250 | 25U',
                                                       '张三(2笔) 200 | 20U',
-                                                      '项目A(2笔) 100U ＋ 40RMB | 104U'])
+                                                      '项目A(2笔) 100U ＋ 40¥ | 104U'])
         self.assertNotIn('指定备注', section)
         self.assertNotIn('不计入', section)
         self.assertNotIn('999', section)

@@ -22,6 +22,7 @@
 """
 import json
 import copy
+import ipaddress
 import os
 import threading
 import time
@@ -45,14 +46,9 @@ MESSAGES_FILE = 'messages_page.html'
 TOTP_GRACE = 300
 
 # ===== 密码错误锁定 =====
-# 注意：走 Tailscale Funnel 进来时，所有外部连接在服务器看来都来自 127.0.0.1，
-# 所以「按 IP 限流」对公网没用，真正管用的是「全局计数」。
-#
-# ★ 有了商户之后必须按「账号」分开计数：以前全局 8 次就锁，
-#   商户打错几次密码会把管理员也锁在门外，外人还能拿商户登录框当武器。
-FAIL_LIMIT = 5            # 同一个 IP 连续错几次就锁
-MERCHANT_FAIL_LIMIT = 10  # 同一个商户账号连续错几次就锁
-GLOBAL_FAIL_LIMIT = 30    # ★ 只统计【管理员】的失败（见 _record_fail）
+# 管理员、商户及密码头共用来源 IP 的计数，换账号也不能绕过。
+# 只锁失败来源，不用全局或账号锁牵连其他来源的正常登录。
+FAIL_LIMIT = 1            # 同一个 IP 输错一次立即锁定
 FAIL_WINDOW = 300         # 统计窗口（秒）
 LOCK_TIME = 300           # 锁定时长（秒）
 
@@ -261,14 +257,12 @@ class PanelHandler(BaseHTTPRequestHandler):
     totp_ok_until = 0.0
 
     # 锁定状态（类变量，所有请求共享）
-    # ★ key 带前缀：'admin|1.2.3.4' / 'm|zhangsan' —— 各算各的，互不牵连
+    # key 为经过可信代理解析的来源 IP。
     _fail_lock = threading.Lock()
     _fails = {}
     _access_lock = threading.Lock()
     _access_seen = {}      # 'ip|身份' → 上次记访问的时间
     _lock_until = {}       # key -> 解锁时间
-    _global_fails = []     # ★ 只统计管理员的失败
-    _global_lock = 0.0     # 全局解锁时间（只锁管理员入口）
 
     def log_message(self, *a):
         pass
@@ -276,42 +270,31 @@ class PanelHandler(BaseHTTPRequestHandler):
     # -------- 限流 --------
     def _locked(self, ip, now):
         """返回 (是否锁定, 还要等几秒)"""
-        if now < PanelHandler._global_lock:
-            return True, int(PanelHandler._global_lock - now)
         until = PanelHandler._lock_until.get(ip, 0)
         if now < until:
-            return True, int(until - now)
+            return True, max(1, int(until - now))
         return False, 0
 
-    def _record_fail(self, key, now, limit=None):
-        """记一次密码错误。key 形如 'admin|1.2.3.4' 或 'm|zhangsan'
-
-        ★ 只有管理员的失败才进全局计数 —— 否则商户打错密码会把管理员
-          一起锁在门外，外人还能拿商户登录框当武器专门锁你。
-        """
-        lim = limit or FAIL_LIMIT
+    def _record_fail(self, key, now):
+        """按来源记录失败；被锁后的请求不延长封锁，也不重复写审计记录。"""
         with PanelHandler._fail_lock:
+            for old, times in list(PanelHandler._fails.items()):
+                if not times or now - times[-1] >= FAIL_WINDOW:
+                    PanelHandler._fails.pop(old, None)
+            for old, until in list(PanelHandler._lock_until.items()):
+                if until <= now:
+                    PanelHandler._lock_until.pop(old, None)
+            if now < PanelHandler._lock_until.get(key, 0):
+                return
             lst = [t for t in PanelHandler._fails.get(key, [])
                    if now - t < FAIL_WINDOW]
             lst.append(now)
-            if len(lst) >= lim:
+            if len(lst) >= FAIL_LIMIT:
                 PanelHandler._lock_until[key] = now + LOCK_TIME
                 log('⚠️ %s 密码连续错 %d 次，锁定 %d 分钟'
-                    % (key, lim, LOCK_TIME // 60))
+                    % (key, FAIL_LIMIT, LOCK_TIME // 60))
                 lst = []
             PanelHandler._fails[key] = lst
-
-            if key.startswith('admin|'):
-                g = [t for t in PanelHandler._global_fails
-                     if now - t < FAIL_WINDOW]
-                g.append(now)
-                if len(g) >= GLOBAL_FAIL_LIMIT:
-                    PanelHandler._global_lock = now + LOCK_TIME
-                    log('⚠️⚠️ 管理密码错误次数过多，管理入口锁定 %d 分钟'
-                        '（如果有人在外面爆破，这条日志会不停出现）'
-                        % (LOCK_TIME // 60))
-                    g = []
-                PanelHandler._global_fails = g
 
     def _clear_fail(self, ip):
         with PanelHandler._fail_lock:
@@ -387,19 +370,22 @@ class PanelHandler(BaseHTTPRequestHandler):
         # ② 管理员：老的密码头（保持兼容，现有脚本/习惯一行不用改）
         if not self.password:
             return {'role': 'admin', 'name': '管理员'}
-        ip = (self.client_address or ('?',))[0]
-        key = 'admin|%s' % ip
+        key = self._client_ip()
         now = time.time()
         locked, wait = self._locked(key, now)
         if locked:
-            self._lock_msg = '密码错误次数过多，已暂时锁定，请 %d 秒后再试' % wait
+            self._lock_msg = '此 IP 登录失败，已暂时锁定，请 %d 秒后再试' % wait
             return None
-        if safe_eq(self.headers.get('X-Panel-Pass', ''), self.password):
+        supplied = self.headers.get('X-Panel-Pass', '')
+        if not supplied:
+            self._lock_msg = '请先登录'
+            return None
+        if safe_eq(supplied, self.password):
             self._clear_fail(key)
             return {'role': 'admin', 'name': '管理员'}
         self._record_fail(key, now)
         locked, wait = self._locked(key, time.time())
-        self._lock_msg = ('密码错误次数过多，已暂时锁定，请 %d 秒后再试' % wait
+        self._lock_msg = ('此 IP 登录失败，已暂时锁定，请 %d 秒后再试' % wait
                           if locked else '密码错误')
         return None
 
@@ -606,20 +592,17 @@ class PanelHandler(BaseHTTPRequestHandler):
 
     # ================= 登录 / 密码 =================
     def _client_ip(self):
-        """取客户端 IP
-
-        ★ 面板挂在 Tailscale funnel 后面，这时候 client_address 是内网地址
-          （100.x 那种），真实 IP 在转发头里。有就用它。
-        ⚠️ 这些头客户端可以伪造 —— 面板本来就不是高安全场景，
-           日志用来「看个大概」，别当成铁证。
-        """
-        for h in ('X-Forwarded-For', 'X-Real-IP', 'CF-Connecting-IP'):
-            v = (self.headers.get(h) or '').strip()
-            if v:
-                first = v.split(',')[0].strip()
-                if first:
-                    return first
-        return (self.client_address or ('?',))[0]
+        """只信任本机代理覆盖的 X-Real-IP；直连和可追加的转发链不可信。"""
+        peer = (self.client_address or ('?',))[0]
+        try:
+            address = ipaddress.ip_address(peer)
+            if address.is_loopback:
+                value = (self.headers.get('X-Real-IP') or '').strip()
+                if value:
+                    return str(ipaddress.ip_address(value))
+            return str(address)
+        except ValueError:
+            return peer
 
     def _log_login(self, user, role, ok):
         """记一条登录日志。★ 绝不因为它失败而影响登录本身"""
@@ -666,23 +649,21 @@ class PanelHandler(BaseHTTPRequestHandler):
         b = self._body()
         user = str(b.get('user') or '').strip()
         pw = str(b.get('pass') or '')
-        ip = self._client_ip()
+        key = self._client_ip()
+        now = time.time()
+        locked, wait = self._locked(key, now)
+        if locked:
+            self._json({'ok': False, 'error':
+                        '此 IP 登录失败，已暂时锁定，请 %d 秒后再试' % wait}, 401)
+            return
 
         if not user:
             # 管理员：用户名留空，走老的密码头那套（行为跟以前完全一样）
-            key = 'admin|%s' % ip
-            now = time.time()
-            locked, wait = self._locked(key, now)
-            if locked:
-                self._log_login('（管理员）', 'admin', False)
-                self._json({'ok': False, 'error':
-                            '密码错误次数过多，已暂时锁定，请 %d 秒后再试' % wait},
-                           401)
-                return
             if self.password and not safe_eq(pw, self.password):
                 self._record_fail(key, now)
                 self._log_login('（管理员）', 'admin', False)
-                self._json({'ok': False, 'error': '密码不对'}, 401)
+                self._json({'ok': False, 'error':
+                            '此 IP 登录失败，已暂时锁定，请 %d 秒后再试' % LOCK_TIME}, 401)
                 return
             self._clear_fail(key)
             self._log_login('（管理员）', 'admin', True)
@@ -690,21 +671,14 @@ class PanelHandler(BaseHTTPRequestHandler):
                         'must_change': False, 'token': ''})
             return
 
-        # 商户：按账号限流，绝不影响管理员
-        key = 'm|%s' % user.lower()
-        now = time.time()
-        locked, wait = self._locked(key, now)
-        if locked:
-            self._log_login(user, 'merchant', False)
-            self._json({'ok': False, 'error':
-                        '密码错误次数过多，请 %d 秒后再试' % wait}, 401)
-            return
+        # 商户和管理员共用此来源的限额，避免换账号继续猜密码。
         m = self.merch.verify(user, pw) if self.merch else None
         if not m:
-            self._record_fail(key, now, MERCHANT_FAIL_LIMIT)
+            self._record_fail(key, now)
             self._log_login(user, 'merchant', False)
             # 不说「用户名不存在」还是「密码错」，别帮人枚举账号
-            self._json({'ok': False, 'error': '账号或密码不对'}, 401)
+            self._json({'ok': False, 'error':
+                        '此 IP 登录失败，已暂时锁定，请 %d 秒后再试' % LOCK_TIME}, 401)
             return
         self._clear_fail(key)
         self._log_login(user, 'merchant', True)

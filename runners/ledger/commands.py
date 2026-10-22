@@ -35,7 +35,7 @@ SIGNED_AMOUNT_RE = re.compile(r"(?P<amount>-?\d+(?:\.\d+)?)")
 #   负号也收进来（`+9000/-3`）—— 不然后面那个 `-3` 会被当成普通备注，
 #   而他明明是写错了汇率，得**报错**而不是默默按群汇率算
 ENTRY_AMOUNT_RE = re.compile(
-    r"(?P<amount>-?\d+(?:\.\d+)?)(?P<unit>[uU]?)(?P<modifiers>(?:[/*]-?\d+(?:\.\d+)?){0,2})")
+    r"(?P<amount>-?\d+(?:\.\d+)?)(?P<unit>[uU]?)(?P<modifiers>(?:[/*×]-?\d+(?:\.\d+)?){0,2})")
 
 # ★★ 「这就是一条记账，一个字都不多」的样子：`+9000`、`+9000/9`、`-30`…
 #   为什么要单独认这个（2026-10-08 用户实测报的）：
@@ -45,12 +45,13 @@ ENTRY_AMOUNT_RE = re.compile(
 #      「加备注就对、不加备注就错」这种怪现象）。
 #   判据要**卡死整串**（fullmatch）：`1000/9`（没符号）还是交给算式，
 #   `+1000+200` 这种也还是算式，一律不受影响。
-ENTRY_ONLY_RE = re.compile(r"[+-]\s*\d+(?:\.\d+)?[uU]?(?:[/*]-?\d+(?:\.\d+)?){0,2}")
+ENTRY_ONLY_RE = re.compile(r"[+-]\s*\d+(?:\.\d+)?[uU]?(?:[/*×]-?\d+(?:\.\d+)?){0,2}")
 
 
-def is_entry_text(text: str) -> bool:
+def is_entry_text(text: str, *, u_mode: bool = False) -> bool:
     """这段文字是不是「一条记账」（最简形式，能带单笔汇率）"""
-    return bool(ENTRY_ONLY_RE.fullmatch((text or "").strip()))
+    text = (text or "").strip()
+    return (u_mode or '×' not in text) and bool(ENTRY_ONLY_RE.fullmatch(text))
 ENTRY_NUMBER_RE = re.compile(r"#(?P<number>\d+)")
 LOCAL_TZ = timezone(timedelta(hours=8))
 RECENT_LIMIT = 3
@@ -312,7 +313,7 @@ def handle_text(
         return CommandResult(f"已清空 {count} 笔流水，账单已重新计数。" + suffix, changed=True)
 
     try:
-        parsed = _parse_entry(normalized)
+        parsed = _parse_entry(normalized, u_mode=store.settlement_unit(chat_id) == 'RMB')
     except ValueError as exc:
         # 单笔汇率写得不对（0 或负数）—— 直接告诉他，别默默记账
         return CommandResult(str(exc))
@@ -362,8 +363,12 @@ def _mine_totals(entries: list[LedgerEntry], unit='U') -> tuple[Decimal, Decimal
     return income, payout
 
 
+def _currency_label(unit):
+    return '¥' if unit in ('RMB', 'CNY') else unit
+
+
 def _money_parts(values):
-    return ' ＋ '.join(f'{_format_usdt(value)}{unit}' for unit, value in values.items())
+    return ' ＋ '.join(f'{_format_usdt(value)}{_currency_label(unit)}' for unit, value in values.items())
 
 
 def _settlement_totals(store, entries):
@@ -371,7 +376,7 @@ def _settlement_totals(store, entries):
 
 
 def _totals_lines(store, entries, label):
-    return [f'{label} {len(records)} 笔 ｜ 加分 +{_format_compact_money(due)} {unit} ｜ 下发 -{_format_compact_money(paid)} {unit}'
+    return [f'{label} {len(records)} 笔 ｜ 加分 +{_format_compact_money(due)} {_currency_label(unit)} ｜ 下发 -{_format_compact_money(paid)} {_currency_label(unit)}'
             for unit, records in store.entry_groups(entries).items() for due, paid in [_mine_totals(records, unit)]]
 
 
@@ -465,7 +470,7 @@ def format_mine_multi(store: LedgerStore, user_id: int,
         return head + "\n\n这些群里都没有你的记账记录。"
     tail = ["", "━━━━━━━━━━", *[
         "合计 %d 笔 ｜ 加分 +%s %s ｜ 下发 -%s %s" %
-        (count, _format_compact_money(inc), unit, _format_compact_money(out), unit)
+        (count, _format_compact_money(inc), _currency_label(unit), _format_compact_money(out), _currency_label(unit))
         for unit, (count, inc, out) in sorted(totals.items())]]
     return "\n".join([head, ""] + blocks + tail)
 
@@ -501,7 +506,7 @@ def format_owner_statistics(store: LedgerStore, chats: list[tuple[int, str]]) ->
         lines.extend([*_totals_lines(store, entries, '本群合计'), ''])
     lines.extend(["━━━━━━━━━━", *[
         "全部所选群合计 %d 笔 ｜ 加分 +%s %s ｜ 下发 -%s %s" %
-        (count, _format_compact_money(inc), unit, _format_compact_money(out), unit)
+        (count, _format_compact_money(inc), _currency_label(unit), _format_compact_money(out), _currency_label(unit))
         for unit, (count, inc, out) in sorted(totals.items())]])
     return "\n".join(lines)
 
@@ -622,10 +627,10 @@ def format_entry(
     value = settlement_value(entry, unit)
     display_amount = value if entry.kind == "income" else -value
     amount_sign = "+" if display_amount >= 0 else ""
-    amount_value = f"{amount_sign}{_format_compact_money(display_amount)} {unit}"
+    amount_value = f"{amount_sign}{_format_compact_money(display_amount)} {_currency_label(unit)}"
     amount_text = _blue(amount_value) if entry.kind == "payout" else amount_value
     if entry.kind == 'income' and not for_bill:
-        source_unit = 'RMB' if entry.currency == 'CNY' else entry.currency
+        source_unit = _currency_label(entry.currency)
         amount_text = f'{_format_compact_money(entry.amount)}{source_unit} → {amount_text}'
     if for_bill:
         attribution = entry.note or entry.operator_name[:RECENT_OPERATOR_NAME_LIMIT]
@@ -653,7 +658,7 @@ def _format_group_lines(
         return []
     lines = []
     for _, entry in entries:
-        calculation = _entry_calculation(entry, entry_settlement_unit(entry, pure_u))
+        calculation = _entry_calculation(entry, entry_settlement_unit(entry, pure_u), show_fee=False)
         attribution = entry.note or entry.operator_name
         if hide_operator and attribution == entry.operator_name:
             attribution = ""
@@ -662,19 +667,19 @@ def _format_group_lines(
     return lines
 
 
-def _entry_calculation(entry: LedgerEntry, unit='U') -> str:
+def _entry_calculation(entry: LedgerEntry, unit='U', *, show_fee=True) -> str:
     amount = _format_compact_money(entry.amount)
     if entry.kind == 'payout':
         value = _format_compact_money(-settlement_value(entry, unit))
-        return _blue(f'{"+" if entry.amount < 0 else ""}{value}{unit}')
+        return _blue(f'{"+" if entry.amount < 0 else ""}{value}{_currency_label(unit)}')
     if unit == 'RMB':
         if entry.currency == 'U':
-            return f'{amount}U × {_format_compact_money(entry.rate)} = {_format_compact_money(entry.payable_amount)}RMB'
-        return f'{amount}RMB = {_format_compact_money(entry.payable_amount)}RMB'
+            return f'{amount}U × {_format_compact_money(entry.rate)} = {_format_compact_money(entry.payable_amount)}¥'
+        return f'{amount}¥ = {_format_compact_money(entry.payable_amount)}¥'
     if entry.currency == 'U':
         return f'{_format_compact_money(entry.payable_amount)}/{_format_compact_money(entry.rate)}={_format_compact_money(entry.net_amount)}U'
     calculation = f'{amount}/{_format_compact_money(entry.rate)}={_format_compact_money(entry.net_amount)}U'
-    if entry.fee_percent:
+    if show_fee and entry.fee_percent:
         calculation += f'（费率{_format_percent(entry.fee_percent)}）'
     return calculation
 
@@ -852,7 +857,7 @@ def _entry_defaults(store, chat_id, parsed, original=None):
     return kind, amount, note, rate, fee, currency
 
 
-def _parse_entry(text: str) -> tuple[str, Decimal, str, Decimal | None, Decimal | None, str] | None:
+def _parse_entry(text: str, *, u_mode: bool = False) -> tuple[str, Decimal, str, Decimal | None, Decimal | None, str] | None:
     name = ''
     if text.startswith(('+', '-')):
         if not re.match(r'[+-]\s*\d', text):
@@ -871,8 +876,10 @@ def _parse_entry(text: str) -> tuple[str, Decimal, str, Decimal | None, Decimal 
         match = ENTRY_AMOUNT_RE.match(tail)
         if match is None:
             return None
+        if '×' in match['modifiers'] and not u_mode:
+            return None
         rest = tail[match.end():]
-        if rest.startswith(('/', '*', 'u', 'U')):
+        if rest.startswith(('/', '*', '×', 'u', 'U')):
             raise ValueError('格式：+1000/7.3、+1000*0.12、+1000u/7.3；参数不能重复')
         amount = Decimal(match['amount'])
         if prefix == '-':
@@ -880,7 +887,8 @@ def _parse_entry(text: str) -> tuple[str, Decimal, str, Decimal | None, Decimal 
         elif kind == 'income' and amount < 0:
             raise ValueError('入款修正请使用 -1000')
         modifiers = {}
-        for symbol, number in re.findall(r'([/*])(-?\d+(?:\.\d+)?)', match['modifiers']):
+        for symbol, number in re.findall(r'([/*×])(-?\d+(?:\.\d+)?)', match['modifiers']):
+            symbol = '/' if symbol == '×' or (u_mode and symbol == '*') else symbol
             if symbol in modifiers:
                 raise ValueError('单笔汇率或费率不能重复填写')
             modifiers[symbol] = Decimal(number)

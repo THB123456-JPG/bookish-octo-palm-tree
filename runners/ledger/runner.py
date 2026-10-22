@@ -765,7 +765,7 @@ class LedgerRunner(BaseRunner):
         #   不加备注就会被算式抢走（用户 2026-10-08 实测：
         #   `+1000/9 努力` 对，`+1000/9` 却回了个 111.11）。
         #   `1000/9`（不带符号）照旧是算式。
-        if not C.is_entry_text(text):
+        if not C.is_entry_text(text, u_mode=st.settlement_unit(chat_id) == 'RMB'):
             calc = calculator.calculate_expression(text)
             if calc is not None:
                 self.send_html(chat_id, calc, reply_to=msg.get('message_id'))

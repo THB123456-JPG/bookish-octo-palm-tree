@@ -884,7 +884,9 @@ function login(){
     api('/api/bots').then(function(d){
       _setLS('pw', PW); _setLS('token', '');
       startUI(d);
-    }).catch(function(){ toast('密码不对'); });
+    }).catch(function(e){
+      if(!e || e.message!=='401') toast('连接失败，请检查网络后重试');
+    });
     return;
   }
   // 商户
@@ -895,7 +897,9 @@ function login(){
       _setLS('token', TOK); _setLS('pw', '');
       if(d.must_change){ openChpass(true); return; }
       api('/api/bots').then(startUI).catch(function(){});
-    }).catch(function(){ toast('登录失败'); });
+    }).catch(function(e){
+      if(!e || e.message!=='401') toast('连接失败，请检查网络后重试');
+    });
 }
 
 // ★ / 和 /m 各存各的登录态，互不串门

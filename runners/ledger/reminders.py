@@ -13,7 +13,7 @@ from datetime import datetime, timedelta
 from decimal import Decimal
 
 from core import log
-from .commands import _summarize_entries, _settlement_totals
+from .commands import _summarize_entries, _settlement_totals, _currency_label
 from .storage import LEDGER_TZ, LedgerStore
 
 REMIND_HOUR = 9          # 每天几点检查（北京时间）
@@ -21,7 +21,7 @@ REMIND_HOUR = 9          # 每天几点检查（北京时间）
 
 def format_cutoff_reminder(cutoff_at: datetime, balance: Decimal | dict) -> str:
     cutoff_at = cutoff_at.astimezone(LEDGER_TZ)
-    amount = (' ＋ '.join(f'{abs(value):.2f}{unit}' for unit,value in balance.items())
+    amount = (' ＋ '.join(f'{abs(value):.2f}{_currency_label(unit)}' for unit,value in balance.items())
               if isinstance(balance, dict) else f'{abs(balance):.2f}')
     return (
         '📝系统 %s 日切账单\n'
