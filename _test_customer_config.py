@@ -50,6 +50,29 @@ class CustomerTests(unittest.TestCase):
         p.update(kw)
         miniapp.action(self.mgr, self.bot, 111, 'staff', dict(user_id=uid,add=True,name='测试',grants=p))
 
+    def test_unpaid_rmb_switch_defaults_off_persists_and_is_customer_scoped(self):
+        cid = -10022
+        self.assertFalse(CC.settings(self.bot)['features']['unpaid_rmb'])
+        fields = miniapp.overview(self.mgr, self.bot, 111)['feature_fields']
+        self.assertIn(('账单显示', 'unpaid_rmb', '未下发显示人民币', False), [row[:4] for row in fields])
+        self.send('设置汇率6.65', cid=cid)
+        self.send('下发-890', cid=cid)
+        before = C.format_bill(self.r.store, cid)
+        original = [tuple(row) for row in self.r.store.conn.execute('SELECT * FROM entries')]
+        self.assertIn('未下发：【<a href="https://t.me/">890U</a>】', before)
+        with self.assertRaises(PermissionError):
+            self.save('features', dict(CC.settings(self.bot)['features'], unpaid_rmb=True), uid=222)
+        self.features(unpaid_rmb=True)
+        self.send('账单', cid=cid)
+        self.assertIn('5918.5¥ | 890U', self.calls[-1][1]['text'])
+        saved = core.load_json(core.BOTS_FILE, [])
+        self.assertTrue(CC.settings(next(b for b in saved if b['id'] == self.bot['id']))['features']['unpaid_rmb'])
+        self.assertFalse(CC.settings(self.mgr.find('ledger2'))['features']['unpaid_rmb'])
+        self.features(unpaid_rmb=False)
+        self.send('账单', cid=cid)
+        self.assertEqual(C.format_bill(self.r.store, cid), before)
+        self.assertEqual(original, [tuple(row) for row in self.r.store.conn.execute('SELECT * FROM entries')])
+
     def test_private_help_dispatch_uses_nine_category_menu(self):
         for uid in (111, 999):
             for text in ('帮助', '/help', '使用说明', '菜单'):

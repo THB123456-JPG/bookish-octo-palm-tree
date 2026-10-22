@@ -514,6 +514,9 @@ def format_bill(store: LedgerStore, chat_id: int, scope: str = "today", show_all
     due = {unit: values[0] for unit, values in totals.items()}
     paid = {unit: values[1] for unit, values in totals.items()}
     balances = {unit: due[unit] - paid[unit] for unit in totals}
+    balance_text = _money_parts(balances)
+    if options.get('unpaid_rmb') and set(totals) == {'U'} and not options.get('pure_u'):
+        balance_text = f"{_format_compact_money(balances['U'] * summary.rate)}¥ | {balance_text}"
     inputs = input_totals(entries)
     view_mode = store.get_ledger_view_mode(chat_id)
     rate_label = _format_money(summary.rate) if store.is_realtime_rate(chat_id) else _format_rate(summary.rate)
@@ -554,7 +557,7 @@ def format_bill(store: LedgerStore, chat_id: int, scope: str = "today", show_all
         "",
         f"应下发：{_format_compact_money(summary.payable_amount)} | {_money_parts(due)}" if set(totals) == {'U'} and not options.get('pure_u') else f"应下发：{_money_parts(due)}",
         f"已下发：{_money_parts(paid)}",
-        f"未下发：【{_blue(_money_parts(balances))}】",
+        f"未下发：【{_blue(balance_text)}】",
     ]
     if recent_entries and view_mode == "detailed":
         lines.append("")

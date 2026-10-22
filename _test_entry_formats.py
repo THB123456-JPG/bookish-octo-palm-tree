@@ -30,6 +30,47 @@ class EntryFormatsTests(unittest.TestCase):
         return handle_text(self.st, -1001, actor or self.boss, text, {111},
                            reply_user=reply, message_id=mid if mid is not None else self.mid)
 
+    def test_unpaid_rmb_equivalent_uses_displayed_rate_without_changing_entries(self):
+        self.send('设置汇率9.5')
+        self.send('设置费率0')
+        self.assertIn('>0U</a>】', format_bill(self.st, -1001))
+        self.st.customer_options = {'unpaid_rmb': True}
+        self.assertIn('>0¥ | 0U</a>】', format_bill(self.st, -1001))
+        self.send('下发500')
+        self.assertIn('>-4750¥ | -500U</a>】', format_bill(self.st, -1001))
+        self.send('+9500')
+        original = [tuple(row) for row in self.st.conn.execute('SELECT * FROM entries')]
+        for mode in ('compact', 'detailed'):
+            self.st.set_ledger_view_mode(-1001, mode)
+            for scope in ('today', 'full'):
+                bill = format_bill(self.st, -1001, scope=scope)
+                self.assertIn('未下发：【<a href="https://t.me/">4750¥ | 500U</a>】', bill)
+                self.assertIn('已下发：500U', bill)
+        self.send('设置汇率6.67')
+        self.assertIn('>3335¥ | 500U</a>】', format_bill(self.st, -1001))
+        self.assertEqual(original, [tuple(row) for row in self.st.conn.execute('SELECT * FROM entries')])
+        self.send('下发499.99')
+        self.assertIn('>0.07¥ | 0.01U</a>】', format_bill(self.st, -1001))
+        previous = self.st.previous_accounting_date(-1001)
+        with self.st.conn:
+            self.st.conn.execute('UPDATE entries SET accounting_date=?', (previous,))
+        self.assertIn('>0.07¥ | 0.01U</a>】', format_bill(self.st, -1001, scope='yesterday'))
+
+    def test_unpaid_display_preserves_pure_u_rmb_and_mixed_settlements(self):
+        cases = [({'pure_u': True}, {}, None),
+                 ({}, {'-1001': 'U'}, None),
+                 ({}, {'-1001': 'U'}, '+100'),
+                 ({}, {}, '+100')]
+        for options, currencies, entry in cases:
+            with self.subTest(options=options, currencies=currencies, entry=entry):
+                self.st.customer_options = options
+                self.st.default_currency = currencies
+                if entry:
+                    self.send(entry)
+                before = format_bill(self.st, -1001)
+                self.st.customer_options = dict(options, unpaid_rmb=True)
+                self.assertEqual(format_bill(self.st, -1001), before)
+
     def test_fee_percent_ratio_rebate_and_priority(self):
         cases = [('+1000*0.12', '12', '880', '88'), ('+1000*12', '12', '880', '88'),
                  ('+1000*3', '3', '970', '97'), ('+1000*1', '1', '990', '99'),
