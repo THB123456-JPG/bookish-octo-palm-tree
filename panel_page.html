@@ -729,8 +729,14 @@ sudo bash ~/tgpanel-node-setup/node_install.sh</pre>
 <div id="extModal" style="display:none">
   <div class="box">
     <h3 id="extTitle">续期</h3>
-    <div class="muted" style="margin:8px 0 16px">选一个时长，从「现在」开始重新计算到期时间</div>
+    <div class="muted" style="margin:8px 0 16px">正式续期累加剩余时间；已到期、试用及试用转正式从当前时间计算</div>
     <div id="extOpts" class="row" style="justify-content:center"></div>
+    <div class="muted" style="margin-top:16px">自定义天数：从当前时间计算到期时间</div>
+    <div class="row" style="margin-top:8px">
+      <input id="extDays" type="number" min="1" max="36500" step="1"
+             placeholder="输入天数，如 15" aria-label="自定义天数" style="flex:1;min-width:0">
+      <button onclick="doCustomExtend()">应用自定义天数</button>
+    </div>
     <button class="gray" style="width:100%;margin-top:18px" onclick="closeExt()">取消</button>
   </div>
 </div>
@@ -1585,6 +1591,7 @@ var extId = null;
 
 function openExt(id, note){
   extId = id;
+  document.getElementById('extDays').value = '';
   document.getElementById('extTitle').textContent = '给「'+note+'」续期';
   var box = document.getElementById('extOpts');
   box.innerHTML = '';
@@ -1602,11 +1609,20 @@ function closeExt(){
   document.getElementById('extModal').style.display = 'none';
 }
 
-function doExtend(dur, label){
+function doCustomExtend(){
+  var days = Number(document.getElementById('extDays').value);
+  if(!Number.isInteger(days) || days < 1 || days > 36500){
+    toast('自定义天数必须是 1 至 36500 的整数');
+    return;
+  }
+  doExtend('custom', '自定义'+days+'天', days);
+}
+
+function doExtend(dur, label, days){
   if(!extId) return;
   var id = extId;
   closeExt();
-  api('/api/bots/'+id+'/extend', {method:'POST', body:JSON.stringify({duration:dur})})
+  api('/api/bots/'+id+'/extend', {method:'POST', body:JSON.stringify(dur==='custom'?{duration:dur,days:days}:{duration:dur})})
     .then(function(d){
       if(d.ok){ toast('已续期：'+label); refresh(); }
       else toast('失败：'+d.error);

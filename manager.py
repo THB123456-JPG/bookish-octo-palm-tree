@@ -12,7 +12,7 @@ import threading
 import time
 import copy
 import importlib
-from datetime import datetime
+from datetime import datetime, timedelta, timezone
 
 import core
 from core import TgAPI, TgError, gen_code, gen_id, load_json, log, save_json
@@ -36,6 +36,7 @@ DEFAULT_TYPE = 'kefu'
 
 # 时长选项：key -> 天数（0 表示永久）
 DURATIONS = [
+    ('trial7d', '试用7天', 7),
     ('1d',      '1 天',    1),
     ('30d',     '1 个月',  30),
     ('90d',     '3 个月',  90),
@@ -53,6 +54,7 @@ SHOP_CLEAR_ON_ASSIGN = ('trx_own', 'provider_key', 'premium_key',
 
 GRACE_DAYS = 7          # 停用后再过这么多天就自动删除
 CHECK_INTERVAL = 300    # 多久检查一次到期（秒）
+RENEWAL_TZ = timezone(timedelta(hours=8))
 
 
 def type_name(t):
@@ -60,6 +62,8 @@ def type_name(t):
 
 
 def duration_label(key):
+    if key == 'custom':
+        return '自定义天数'
     return DURATION_MAP.get(key, DURATION_MAP[DEFAULT_DURATION])[0]
 
 
@@ -639,17 +643,24 @@ class BotManager:
             % (b.get('note') or bid, b.get('username')))
         return True, ''
 
-    def extend(self, bid, duration):
-        """续期：从「现在」重新算时长，并解除停用状态"""
+    def extend(self, bid, duration, custom_days=None):
+        """固定正式续期累加；自定义、试用及试用转正式从现在计时。"""
         b = self.find(bid)
         if not b:
             return False, '找不到这个机器人'
-        if duration not in DURATION_MAP:
-            return False, '不支持的时长'
-        label, days = DURATION_MAP[duration]
+        if duration == 'custom':
+            if type(custom_days) is not int or not 1 <= custom_days <= 36500:
+                return False, '自定义天数必须是 1 至 36500 的整数'
+            label, days = '自定义%d天' % custom_days, custom_days
+        else:
+            if duration not in DURATION_MAP:
+                return False, '不支持的时长'
+            label, days = DURATION_MAP[duration]
         with self.lock:
+            from_now = duration in ('trial7d', 'custom') or b.get('duration') == 'trial7d'
+            start = time.time() if from_now else max(time.time(), int(b.get('expire_at') or 0))
             b['duration'] = duration
-            b['expire_at'] = days_to_ts(days)
+            b['expire_at'] = int(start + days * 86400) if days else 0
             b['expired_at'] = 0
             b['enabled'] = True
             b['status'] = 'starting'
@@ -841,14 +852,60 @@ class BotManager:
                              name='expiry-watchdog')
         t.start()
 
+    def check_renewal_reminders(self):
+        now = time.time()
+        local = datetime.fromtimestamp(now, RENEWAL_TZ)
+        if local.hour != 12 or local.minute != 0:
+            return 0
+        today = local.date().isoformat()
+        sent = 0
+        for bid in [b['id'] for b in list(self.bots)]:
+            # ponytail: reuse the manager lock for this daily send; split per-bot
+            # locks if sending starts delaying concurrent subscription changes.
+            with self.lock:
+                b = self.find(bid)
+                if not b or b.get('node_id'):
+                    continue
+                expiry = int(b.get('expire_at') or 0)
+                owner = int(b.get('owner_id') or next(iter(b.get('admin_ids') or []), 0))
+                if owner <= 0 or expiry <= time.time() or b.get('expired_at') or b.get('renewal_notice_date') == today:
+                    continue
+                deadline = datetime.fromtimestamp(expiry, RENEWAL_TZ)
+                if (deadline.date() - local.date()).days > 7:
+                    continue
+                # Persist the daily claim before sending, including uncertain
+                # network outcomes, so a restart cannot send the same notice twice.
+                b['renewal_notice_date'] = today
+                self.save()
+                name = '@' + b['username'] if b.get('username') else b.get('name') or '您的机器人'
+                text = ('⏰ 机器人续费提醒\n\n'
+                        '机器人：%s\n到期时间：%s（北京时间）\n\n'
+                        '您的机器人即将到期，请及时联系服务商续费，以免影响使用。'
+                        % (name, deadline.strftime('%Y-%m-%d %H:%M')))
+                try:
+                    result = TgAPI(b['token']).call('sendMessage', chat_id=owner, text=text,
+                                                  _attempts=1, _timeout=15)
+                    sent += bool(result)
+                except Exception as exc:
+                    log('续费提醒发送未确认（%s）：%s；当天不重复发送' % (bid, type(exc).__name__))
+        return sent
+
     def _watchdog(self):
         log('到期检查已启动（每 %d 秒一次）' % CHECK_INTERVAL)
         while not self.watchdog_stop.is_set():
             try:
+                self.check_renewal_reminders()
+            except Exception as exc:
+                log('续费提醒检查失败：%s' % type(exc).__name__)
+            try:
                 self.check_expiry()
             except Exception as e:
                 log('到期检查出错：%s' % e)
-            self.watchdog_stop.wait(CHECK_INTERVAL)
+            local = datetime.fromtimestamp(time.time(), RENEWAL_TZ)
+            noon = local.replace(hour=12, minute=0, second=0, microsecond=0)
+            if noon <= local:
+                noon += timedelta(days=1)
+            self.watchdog_stop.wait(min(CHECK_INTERVAL, (noon - local).total_seconds()))
 
     def stop_watchdog(self):
         self.watchdog_stop.set()

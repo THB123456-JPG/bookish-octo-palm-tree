@@ -1262,8 +1262,12 @@ class PanelHandler(BaseHTTPRequestHandler):
                     self._json({'ok': False, 'error': str(exc)})
                     return
             elif action == 'extend':
-                d = (self._body() or {}).get('duration') or 'forever'
-                ok2, err = self.mgr.extend(bid, d)
+                body = self._body() or {}
+                d = body.get('duration') or 'forever'
+                if d == 'custom':
+                    ok2, err = self.mgr.extend(bid, d, body.get('days'))
+                else:
+                    ok2, err = self.mgr.extend(bid, d)
                 if not ok2:
                     self._json({'ok': False, 'error': err})
                     return

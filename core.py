@@ -172,15 +172,15 @@ class TgAPI:
         #   不主动记的话，账单/回执这些在消息记录里永远看不到
         self.on_sent = None
 
-    def call(self, method, **params):
+    def call(self, method, *, _attempts=3, _timeout=70, **params):
         url = API_URL.format(token=self.token, method=method)
         last_err = None
-        for attempt in range(3):
+        for attempt in range(_attempts):
             try:
-                r = self.session.post(url, json=params, timeout=70)
+                r = self.session.post(url, json=params, timeout=_timeout)
             except requests.RequestException as e:
                 last_err = e
-                if attempt == 2:
+                if attempt == _attempts - 1:
                     raise TgError('网络错误：%s' % e)
                 time.sleep(3)
                 continue
@@ -188,7 +188,7 @@ class TgAPI:
                 data = r.json()
             except ValueError:
                 last_err = r.text[:200]
-                if attempt == 2:
+                if attempt == _attempts - 1:
                     raise TgError('返回异常：%s' % last_err)
                 time.sleep(3)
                 continue
@@ -204,6 +204,8 @@ class TgAPI:
             code = data.get('error_code')
             desc = data.get('description', '')
             if code == 429:
+                if _attempts == 1:
+                    raise TgError('429 %s' % desc)
                 wait = (data.get('parameters') or {}).get('retry_after', 5)
                 log('触发限流，等待 %d 秒' % wait)
                 time.sleep(wait + 1)
