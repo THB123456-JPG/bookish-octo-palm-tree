@@ -12,7 +12,16 @@ def cleanup(manager, bot, root):
         return
     with manager.lock:
         ledger = bot.get('ledger') or {}
-        references = {r.get('image') for r in (ledger.get('customer') or {}).get('ads',[]) if isinstance(r,dict)}
+        customer = ledger.get('customer') or {}
+        references = set()
+        for section in ('ads', 'replies'):
+            for rule in customer.get(section, []):
+                if not isinstance(rule, dict):
+                    continue
+                if isinstance(rule.get('image'), str):
+                    references.add(rule['image'])
+                if isinstance(rule.get('images'), list):
+                    references.update(ref for ref in rule['images'] if isinstance(ref, str))
         keep_welcome = ledger.get('newbie_welcome_photo') == 'local-welcome'
         # Only generated files with the exact current bot ID can be deleted.
         prefix = re.escape(bot['id'])

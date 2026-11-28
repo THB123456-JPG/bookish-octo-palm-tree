@@ -8,6 +8,7 @@
 requests>=2.31          # 所有对外 HTTP 请求（Telegram、TronGrid、OKX、上游 API）
 certifi>=2024.0         # HTTPS 根证书。★ 打包成 exe 时必须一起带上，见 .spec
 Pillow>=10.0            # 记账机器人画 TRC20 地址核对图（ledger/trc20.py）
+qrcode>=8.2             # 记账机器人续费收款二维码
 
 httpx>=0.27             # 欧易报价、号码归属地和贵金属查询
 

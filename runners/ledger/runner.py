@@ -60,6 +60,8 @@ class LedgerRunner(BaseRunner):
         self._cleanup_busy = set()   # 正在清理的群（防重复起线程）
         self._check_idx = 0          # 群存活轮询游标（后台线程用）
         self._check_lock = threading.Lock()
+        self._rate_choices = {}
+        self._rate_lock = threading.Lock()
         # 私聊查 TRC20 地址 + 监听（见 tron_watch.py）。
         # ★ 它每次操作都**自己开一个 sqlite 连接再关掉**，所以哪个线程调都行 ——
         #   不像 self.store 那样只能在 runner 线程里用。
@@ -573,8 +575,11 @@ class LedgerRunner(BaseRunner):
             return False
         import customer_config as CC
         self.customer.new_group(int(chat_id))
-        if msg.get('new_chat_title') and CC.feature(self.bot, 'title_notice'):
-            self.customer.notify(chat_id, '群名变更：' + C.escape(msg['new_chat_title']))
+        if msg.get('new_chat_title'):
+            if CC.feature(self.bot, 'title_notice'):
+                row = self.store.conn.execute('SELECT title FROM bot_chats WHERE chat_id=?', (chat_id,)).fetchone()
+                self.send_html(chat_id, '修改前：%s\n修改后：%s' % (
+                    C.escape(row[0] if row and row[0] else '未记录'), C.escape(msg['new_chat_title'])))
             self.store.remember_bot_chat(int(chat_id), msg['new_chat_title'], chat['type'])
 
         # 新人进群 → 欢迎
@@ -819,28 +824,58 @@ class LedgerRunner(BaseRunner):
     #    搬过来时函数原样抄进了 price.py，但**没有任何地方调用它** ——
     #    于是说明书上写的「币价」「设置实时汇率」发出去一点反应都没有。
     #    2026-09-29 用户实测报上来的就是这个。
-    def reply_price(self, chat_id, msg):
-        """`币价` / `bj` / `z0` —— 报欧意 USDT/CNY 最新 5 档
-
-        ★★ 抓价放**后台线程**：这是联网动作，而这儿是收消息的主线程。
-           欧意慢（或被墙）的时候主线程一卡，群里所有人的记账都得跟着等 ——
-           记账是本职，绝不能为了「看一眼价格」给它让路。
-        ★ 谁都能问，不用权限（完整版也是这样）。
-        ★ 抓不到就直说抓不到，**绝不编一个价格出来**。
-        """
+    def reply_price(self, chat_id, msg, *, method='all', edit=False, choice=None):
+        """Load public quotes off the polling thread."""
         reply_to = msg.get('message_id')
+        key, nonce = choice if choice else (None, None)
 
         def work():
             try:
-                prices, source = price.fetch_prices()
-                text = price.format_okx_prices(prices, source)
+                rows = tuple(price.fetch_quotes(method))
+                text = price.quote_view(rows, method, choose=bool(nonce))
             except Exception as e:
                 log('[%s] 币价抓取失败：%s' % (self.note(), e))
-                text = '币价获取失败，请稍后再试。'
-            self.send_html(chat_id, text, reply_to=reply_to)
+                rows = ()
+                text = '币价获取失败，已保留本群汇率。' if choice else '币价获取失败，请稍后再试。'
+            if choice:
+                with self._rate_lock:
+                    current = self._rate_choices.get(key)
+                    if not current or current[0] != nonce:
+                        return
+                    self._rate_choices[key] = (nonce, time.monotonic() + price.CHOICE_TTL, method, rows)
+            mid = reply_to if edit else None
+            self.send_quote_card(chat_id, mid, text, method, edit=edit, nonce=nonce, count=len(rows))
 
         threading.Thread(target=work, daemon=True,
                          name='price%s' % chat_id).start()
+
+    def send_quote_card(self, chat_id, mid, text, method, *, edit=False, nonce=None, count=0, confirmed=False):
+        from customer_ui import call_button_markup, native_ledger_icons
+
+        native = native_ledger_icons(self.api, self.bot)
+        kb = {'inline_keyboard': []} if confirmed else price.quote_keyboard(method, native, nonce=nonce, count=count)
+        if native:
+            action = 'editMessageText' if edit else 'sendMessage'
+            message = dict(chat_id=chat_id, text=price.OKX_QUOTE_ICON + text, parse_mode='HTML',
+                           disable_web_page_preview=True)
+            if mid:
+                message['message_id' if edit else 'reply_to_message_id'] = mid
+            try:
+                call_button_markup(self.api, action, reply_markup=kb, **message)
+                return
+            except TgError as e:
+                error = str(e).lower()
+                if 'message is not modified' in error:
+                    return
+                if not error.startswith('400'):
+                    log('[%s] 报价发送失败' % self.note())
+                    return
+                if not confirmed:
+                    kb = price.quote_keyboard(method, nonce=nonce, count=count)
+        if edit:
+            self.edit_html(chat_id, mid, text, kb=kb)
+        else:
+            self.send_html(chat_id, text, kb=kb, reply_to=mid)
 
     BANK_HEADS = ('设置银行密钥', '设置银行卡密钥', '银行密钥', '银行卡密钥',
                   '/bankkey', '设置银行key', '设置银行Key')
@@ -993,17 +1028,7 @@ class LedgerRunner(BaseRunner):
                          name='metal%s' % chat_id).start()
 
     def set_realtime_rate(self, chat_id, actor, msg, store):
-        """`设置实时汇率` —— 按欧意最新 1 档价，把本群汇率改成实时价
-
-        ★ 这条**同步**抓（不像「币价」走后台线程），因为它要写库，
-          而 sqlite 连接不能跨线程（storage 建连接用的是默认的
-          check_same_thread=True）。代价是抓价那几秒主线程在等 ——
-          所以 price.FETCH_TIMEOUT 卡得很短，而且：
-
-        ★★ 抓不到就**一个字节都不改**，报错里带上原汇率。
-           汇率直接决定账单金额（应下发 = 入款 / 汇率）——
-           要是失败还硬写一个数进去，或者写个 0，客户的钱就算错了。
-        """
+        """Open the quote picker. Only a rank selection can update the ledger."""
         reply_to = msg.get('message_id')
         if chat_id >= 0:
             self.send_html(chat_id, '请在群内设置实时汇率。', reply_to=reply_to)
@@ -1012,32 +1037,46 @@ class LedgerRunner(BaseRunner):
                                                   self.ledger_owners(chat_id)):
             self.send_html(chat_id, '无权限设置实时汇率。', reply_to=reply_to)
             return
-        old_rate, _fee = store.get_settings(int(chat_id))
-        try:
-            prices, source = price.fetch_prices()
-        except Exception as e:
-            log('[%s] 实时汇率抓取失败：%s' % (self.note(), e))
-            prices, source = [], ''
-        if not prices:
-            self.send_html(
-                chat_id,
-                '❌ 获取欧意实时汇率失败，已保留当前群原汇率：%s'
-                % calculator.format_calc_result(old_rate),
-                reply_to=reply_to)
+        key = (chat_id, actor.user_id)
+        nonce = secrets.token_hex(6)
+        now = time.monotonic()
+        with self._rate_lock:
+            self._rate_choices = {k: v for k, v in self._rate_choices.items() if v[1] > now}
+            self._rate_choices[key] = (nonce, now + price.CHOICE_TTL, 'all', ())
+        self.reply_price(chat_id, msg, choice=(key, nonce))
+
+    def rate_callback(self, cb_id, chat_id, uid, msg, data):
+        _, _, nonce, target = data.split(':', 3)
+        key = (chat_id, uid)
+        if not chat_id or chat_id >= 0 or not uid or not msg.get('message_id'):
+            self._answer(cb_id, '请在原群选择档位')
             return
-        # ★★ 取**最新 1 档**（prices[0]）—— 完整版的算法就是这个
-        new_rate = store.set_rate(int(chat_id), prices[0], is_realtime=True)
-        self.send_html(
-            chat_id,
-            '\n'.join([
-                '✅ 当前群实时汇率已更新',
-                '',
-                '汇率：%s' % calculator.format_calc_result(new_rate),
-                '来源：欧意 USDT/CNY 最新 1 档（%s）' % source,
-                '更新时间：%s'
-                % datetime.now(LEDGER_TZ).strftime('%Y-%m-%d %H:%M:%S'),
-            ]),
-            reply_to=reply_to)
+        with self._rate_lock:
+            choice = self._rate_choices.get(key)
+            if not choice or choice[0] != nonce or choice[1] <= time.monotonic():
+                self._answer(cb_id, '仅发起人可选择，超时请重新发送设置实时汇率')
+                return
+            if not self.store.is_operator(chat_id, uid, self.ledger_owners(chat_id)):
+                self._answer(cb_id, '无权限设置实时汇率')
+                return
+            _, deadline, method, quotes = choice
+            if target in price.PAYMENT_METHODS:
+                next_nonce = secrets.token_hex(6)
+                self._rate_choices[key] = (next_nonce, deadline, target, ())
+            elif target.isascii() and target.isdigit() and len(target) <= 2 and 1 <= int(target) <= len(quotes):
+                rank = int(target)
+                new_rate = self.store.set_rate(chat_id, quotes[rank - 1][0], is_realtime=True)
+                self._rate_choices.pop(key)
+            else:
+                self._answer(cb_id, '该档位暂无报价')
+                return
+        self._answer(cb_id, '')
+        if target in price.PAYMENT_METHODS:
+            self.reply_price(chat_id, msg, method=target, edit=True, choice=(key, next_nonce))
+        else:
+            text = price.quote_view(quotes, method, selected=rank)
+            text += '\n\n已更新本群汇率 · 第 %d 档 · %s' % (rank, calculator.format_calc_result(new_rate))
+            self.send_quote_card(chat_id, msg['message_id'], text, method, edit=True, confirmed=True)
 
     # ================= 链上密钥（可选）=================
     KEY_HEADS = ('设置密钥', '/tronkey', '设置TRON密钥', '设置链上密钥',
@@ -1315,6 +1354,18 @@ class LedgerRunner(BaseRunner):
     def _group_command(self, chat_id, actor, text, msg):
         """群里能用的管理命令。返回 True 表示已处理"""
         cmd = text.strip()
+
+        if cmd.startswith('设置分组'):
+            if not self.can_manage(chat_id, actor.user_id if actor else 0):
+                self.send_html(chat_id, '无权限设置本群分组。')
+                return True
+            label = cmd[len('设置分组'):].strip()
+            if not label or len(label) > 30 or any(ord(c) < 32 for c in label):
+                self.send_html(chat_id, '用法：设置分组 分组名（1至30个字符）。')
+                return True
+            self.store.set_broadcast_group(int(chat_id), label)
+            self.send_html(chat_id, '本群广播分组已设置为：' + C.escape(label))
+            return True
 
         # @全体 / 通知所有人
         if cmd.startswith(('通知所有人', '/notify_all', '/at_all', '@全体', '@所有人')):
@@ -1606,15 +1657,12 @@ class LedgerRunner(BaseRunner):
 
     # ================= 广播 =================
     def start_broadcast(self, actor, msg, cmd_text):
-        """私聊广播：内容 → 预览 → 选群 → 确认。"""
+        """私聊广播：选择分组或群组 → 内容预览 → 确认。"""
         if not actor:
             return
         uid = actor.user_id
         if not self.can_broadcast(uid):
             self.send_html(uid, '你没有广播权限。')
-            return
-        if msg.get('media_group_id'):
-            self.send_html(uid, '广播请发送单张图片，不要合并为相册。')
             return
         try:
             groups = [dict(r) for r in self.store.list_active_bot_groups()]
@@ -1627,14 +1675,38 @@ class LedgerRunner(BaseRunner):
         inline = G.extract_broadcast_text(cmd_text, '广播')
         self._bc[uid] = dict(groups=groups, selected=set(), waiting=True,
                              text=inline or '', photo=self._biggest_photo(msg), at=time.time())
-        if inline or self._bc[uid]['photo']:
+        if msg.get('media_group_id'):
+            self.broadcast_input(actor, msg, inline or '')
+        elif inline or self._bc[uid]['photo']:
             self._preview_broadcast_content(uid)
         else:
-            self.send_html(uid, '请发送要广播的文字或单张图片。\n图文一起发送：在图片说明中填写文字（最多 1024 字符）。\n发送后先预览，再选择目标群并确认发送。',
-                           kb={'inline_keyboard': [[{'text': '取消', 'callback_data': 'broadcast:cancel'}]]})
+            self.send_html(uid, '请选择广播方式，再选择分组或群组。', kb=self._broadcast_modes())
+
+    @staticmethod
+    def _broadcast_modes():
+        return {'inline_keyboard': [
+            [{'text': '分组广播', 'callback_data': 'broadcast:labels'},
+             {'text': '选择群组', 'callback_data': 'broadcast:groups'}],
+            [{'text': '取消', 'callback_data': 'broadcast:cancel'}]]}
+
+    def _broadcast_label_targets(self, st):
+        labels = self.store.broadcast_group_labels()
+        chosen = {st['labels'][i] for i in st.get('selected_labels', set())}
+        return {int(g['chat_id']) for g in self.store.list_active_bot_groups()
+                if labels.get(int(g['chat_id'])) in chosen}
 
     def _broadcast_kb(self, uid):
         st = self._bc.get(uid) or {}
+        if st.get('scope') == 'labels':
+            rows = [[{'text': ('√ ' if i in st['selected_labels'] else '□ ') + label,
+                      'callback_data': 'broadcast:tag:%d' % i}]
+                    for i, label in enumerate(st['labels'])]
+            rows.extend([
+                [{'text': '全选', 'callback_data': 'broadcast:all'},
+                 {'text': '取消全选', 'callback_data': 'broadcast:clear'}],
+                [{'text': '下一步', 'callback_data': 'broadcast:next'},
+                 {'text': '取消', 'callback_data': 'broadcast:cancel'}]])
+            return {'inline_keyboard': rows}
         kb = G.group_selection_keyboard(st.get('groups') or [],
                                         st.get('selected') or set(), 'broadcast')
         kb['inline_keyboard'].insert(-1, [
@@ -1658,9 +1730,31 @@ class LedgerRunner(BaseRunner):
             self.send_html(uid, '已取消广播。')
             return True
         photo = self._biggest_photo(msg)
-        if msg.get('media_group_id') or not photo and not msg.get('text'):
-            self.send_html(uid, '请发送文字或单张图片；图片可添加说明文字，请勿合并为相册或作为文件发送。')
+        if not photo and not msg.get('text'):
+            self.send_html(uid, '请发送文字或图片，支持最多10张图片组成的相册，请勿作为文件发送。')
             return True
+        if msg.get('media_group_id') or st.get('collecting'):
+            if not photo:
+                self.send_html(uid, '请继续发送图片，或点击「图片选择完成」。')
+                return True
+            if len(text) > 1024:
+                self.send_html(uid, '图片说明文字最多1024字符，请缩短后重新发送。')
+                return True
+            images = st.setdefault('photos', [])
+            if len(images) >= 10:
+                self.send_html(uid, '最多10张图片，请点击「图片选择完成」或取消重选。')
+                return True
+            if photo not in images:
+                images.append(photo)
+            if text:
+                st['text'] = text
+            st.update(collecting=True, waiting=True, photo=images[0], preview_ready=False,
+                      confirm_ready=False, at=time.time())
+            self.send_html(uid, '已接收%d张图片，全部传完后点击「图片选择完成」。' % len(images),
+                           kb={'inline_keyboard': [[{'text': '图片选择完成', 'callback_data': 'broadcast:album_done'},
+                                                    {'text': '取消', 'callback_data': 'broadcast:cancel'}]]})
+            return True
+        st.pop('photos', None)
         st.update(text=text, photo=photo)
         self._preview_broadcast_content(uid)
         return True
@@ -1671,10 +1765,25 @@ class LedgerRunner(BaseRunner):
         cfg = CC.settings(self.bot)
         st['buttons'] = next((t['buttons'] for t in cfg['broadcast_templates'] if t['id'] == cfg['broadcast_template_id']), [])
         rows = [[dict(button) for button in row] for row in st['buttons']]
-        rows.append([{'text': '选择目标群', 'callback_data': 'broadcast:groups'},
-                     {'text': '取消', 'callback_data': 'broadcast:cancel'}])
+        if st.get('targets_ready'):
+            rows.append([{'text': '确认发送（%d个群）' % len(st['selected']), 'callback_data': 'broadcast:confirm'},
+                         {'text': '取消', 'callback_data': 'broadcast:cancel'}])
+        else:
+            rows.extend(self._broadcast_modes()['inline_keyboard'])
         keyboard = {'inline_keyboard': rows}
-        if st.get('photo'):
+        if len(st.get('photos') or []) > 1:
+            try:
+                result = self.api.call('sendMediaGroup', chat_id=uid, media=[
+                    dict(type='photo', media=photo, **({'caption': st['text']} if i == 0 else {}))
+                    for i, photo in enumerate(st['photos'])])
+                if not result:
+                    raise TgError('发送接口未返回结果')
+            except TgError:
+                self.send_html(uid, '相册预览失败，请点击「图片选择完成」重试，尚未广播。')
+                return
+            if not self.send_html(uid, self._broadcast_preview(uid), kb=keyboard):
+                return
+        elif st.get('photo'):
             st['waiting'] = True
             if len(st['text']) > 1024:
                 self.send_html(uid, '图片说明文字最多 1024 字符，请缩短后重新发送图片。')
@@ -1691,7 +1800,7 @@ class LedgerRunner(BaseRunner):
         else:
             if not self.send_html(uid, self._broadcast_preview(uid), kb=keyboard):
                 return
-        st.update(waiting=False, preview_ready=True, at=time.time())
+        st.update(waiting=False, preview_ready=True, confirm_ready=bool(st.get('targets_ready')), at=time.time())
 
     def _edit_broadcast(self, uid, mid, text, kb=None, photo=False):
         method, field = ('editMessageCaption', 'caption') if photo else ('editMessageText', 'text')
@@ -1741,26 +1850,76 @@ class LedgerRunner(BaseRunner):
         if not st:
             self._answer(cb_id, '菜单已失效，请重新发送「广播」')
             return
-        if st.get('waiting') or not st.get('preview_ready'):
-            self._answer(cb_id, '请先发送广播内容并预览')
-            return
-        if data == 'broadcast:groups':
-            st['groups'] = [dict(r) for r in self.store.list_active_bot_groups()]
-            st['selected'] &= {int(g['chat_id']) for g in st['groups']}
-            st.update(confirm_ready=False, at=time.time())
+        if data == 'broadcast:album_done':
+            if not st.get('collecting') or not st.get('photos'):
+                self._answer(cb_id, '请先选择图片')
+                return
             self._answer(cb_id, '')
-            self._edit_broadcast(uid, mid, '请选择要广播的群：', kb=self._broadcast_kb(uid), photo=photo)
+            self._preview_broadcast_content(uid)
+            if st.get('preview_ready'):
+                st['collecting'] = False
+            return
+        if st.get('collecting'):
+            self._answer(cb_id, '请先点击图片选择完成')
+            return
+        if data in ('broadcast:groups', 'broadcast:labels'):
+            st['groups'] = [dict(r) for r in self.store.list_active_bot_groups()]
+            st.update(scope='labels' if data.endswith(':labels') else 'groups',
+                      selected=set(), selected_labels=set(), targets_ready=False,
+                      confirm_ready=False, at=time.time())
+            labels = self.store.broadcast_group_labels()
+            st['labels'] = sorted({labels[int(g['chat_id'])] for g in st['groups'] if int(g['chat_id']) in labels})
+            if st['scope'] == 'labels' and not st['labels']:
+                self._answer(cb_id, '暂无分组，请先在群里发送「设置分组xx」')
+                self._edit_broadcast(uid, mid, '暂无已设置的分组，可选择单独群组广播。', kb=self._broadcast_modes(), photo=photo)
+                return
+            self._answer(cb_id, '')
+            self._edit_broadcast(uid, mid, '请选择广播分组：' if st['scope'] == 'labels' else '请选择要广播的群：',
+                                 kb=self._broadcast_kb(uid), photo=photo)
+            return
+        if data.startswith('broadcast:tag:') or (st.get('scope') == 'labels' and data in ('broadcast:all', 'broadcast:clear')):
+            if st.get('scope') != 'labels':
+                self._answer(cb_id, '请先选择分组广播')
+                return
+            if data == 'broadcast:all':
+                st['selected_labels'] = set(range(len(st['labels'])))
+            elif data == 'broadcast:clear':
+                st['selected_labels'] = set()
+            else:
+                try:
+                    index = int(data.rsplit(':', 1)[1])
+                    if not 0 <= index < len(st['labels']):
+                        raise ValueError()
+                except ValueError:
+                    self._answer(cb_id, '分组不存在')
+                    return
+                st['selected_labels'] ^= {index}
+            st.update(selected=self._broadcast_label_targets(st), confirm_ready=False,
+                      targets_ready=False, at=time.time())
+            self._answer(cb_id, '')
+            self._edit_broadcast(uid, mid, '请选择广播分组：', kb=self._broadcast_kb(uid), photo=photo)
             return
         if data == 'broadcast:next':
             if not st['selected']:
                 self._answer(cb_id, '请至少选择一个群')
                 return
+            st['targets_ready'] = True
             self._answer(cb_id, '')
+            if not st.get('preview_ready'):
+                st.update(waiting=True, at=time.time())
+                self._edit_broadcast(uid, mid, '目标已选择，请发送文字或图片（可多选，最多10张；图片说明最多1024字符）。',
+                                     kb={'inline_keyboard': [[{'text': '取消', 'callback_data': 'broadcast:cancel'}]]}, photo=photo)
+                return
             self._confirm_broadcast(uid, mid)
             return
         if data == 'broadcast:confirm':
-            if not st.get('confirm_ready') or not st['selected']:
+            if st.get('waiting') or not st.get('preview_ready') or not st.get('confirm_ready') or not st['selected']:
                 self._answer(cb_id, '请先选择目标群并核对预览')
+                return
+            if st.get('scope') == 'labels' and st['selected'] != self._broadcast_label_targets(st):
+                st.update(selected=self._broadcast_label_targets(st), confirm_ready=False, targets_ready=False)
+                self._answer(cb_id, '分组成员已变化，请重新核对目标')
+                self._edit_broadcast(uid, mid, '分组成员已变化，请重新选择并核对。', kb=self._broadcast_kb(uid), photo=photo)
                 return
             active = {int(r['chat_id']) for r in self.store.list_active_bot_groups()}
             if not st['selected'] <= active:
@@ -1771,8 +1930,8 @@ class LedgerRunner(BaseRunner):
                 self._edit_broadcast(uid, mid, '群列表已更新，请重新选择目标群。', kb=self._broadcast_kb(uid), photo=photo)
                 return
             targets, content = sorted(st['selected']), st['text']
-            photo, buttons = st.get('photo') or '', st['buttons']
-            if not self._edit_broadcast(uid, mid, '正在广播，请稍候……', photo=photo):
+            photo, buttons = (st.get('photos') if len(st.get('photos') or []) > 1 else st.get('photo')) or '', st['buttons']
+            if not self._edit_broadcast(uid, mid, '正在广播，请稍候……', photo=bool(st.get('photo_mid'))):
                 self._answer(cb_id, '预览更新失败，请重试')
                 return
             self._bc.pop(uid, None)
@@ -1782,6 +1941,9 @@ class LedgerRunner(BaseRunner):
                              daemon=True, name='ledger-bc').start()
             return
         if data in ('broadcast:all', 'broadcast:clear') or data.startswith('broadcast:toggle:'):
+            if st.get('scope') == 'labels':
+                self._answer(cb_id, '请使用当前分组按钮')
+                return
             available = {int(g['chat_id']) for g in st['groups']}
             if data == 'broadcast:all':
                 selected = available
@@ -1841,7 +2003,14 @@ class LedgerRunner(BaseRunner):
             if not active:
                 continue
             try:
-                result = (self.api.call('sendPhoto', chat_id=cid, photo=photo, caption=content, **extra) if photo
+                if isinstance(photo, list):
+                    result = self.api.call('sendMediaGroup', chat_id=cid, media=[
+                        dict(type='photo', media=ref, **({'caption': content} if i == 0 else {}))
+                        for i, ref in enumerate(photo)])
+                    if result and extra:
+                        result = self.api.call('sendMessage', chat_id=cid, text='广播链接', **extra)
+                else:
+                    result = (self.api.call('sendPhoto', chat_id=cid, photo=photo, caption=content, **extra) if photo
                           else self.api.call('sendMessage', chat_id=cid, text=content, **extra))
                 if not result:
                     raise TgError('发送接口未返回结果')
@@ -1851,7 +2020,7 @@ class LedgerRunner(BaseRunner):
                 fail += 1
             time.sleep(0.5)
         summary = '广播完成\n成功：%d\n失败：%d\n耗时：%.2f秒' % (ok, fail, time.time() - started)
-        if not self._edit_broadcast(uid, mid, summary, photo=bool(photo)):
+        if not self._edit_broadcast(uid, mid, summary, photo=bool(photo) and not isinstance(photo, list)):
             self.send_html(uid, summary)
 
     # ================= 菜单过期 =================
@@ -1980,6 +2149,16 @@ class LedgerRunner(BaseRunner):
             elif data == 'ledger:help':
                 self._answer(cb_id, '')
                 self.send_html(chat_id or uid, C.HELP_TEXT)
+            elif data.startswith('ledger:quote:'):
+                import customer_config as CC
+                method = data.rsplit(':', 1)[-1]
+                if chat_id and mid and uid and method in price.PAYMENT_METHODS and CC.feature(self.bot, 'okx'):
+                    self._answer(cb_id, '')
+                    self.reply_price(chat_id, msg, method=method, edit=True)
+                else:
+                    self._answer(cb_id, '报价不可用')
+            elif data.startswith('ledger:rate:') and data.count(':') == 3:
+                self.rate_callback(cb_id, chat_id, uid, msg, data)
             elif not chat_id:
                 self._answer(cb_id, '')
             elif data.startswith('ledger:view:') and not self.can_manage(int(chat_id), uid):

@@ -390,12 +390,16 @@ def overview(mgr, bot, uid):
     result['feature_fields'] = CC.FEATURES
     result['preview_basics'] = CC.settings({})['basics']
     result['message_groups'] = []
+    if p['manage'] or p['broadcast']:
+        result['broadcast_groups'] = []
     if not ledger_path(bot).exists():
         if CC.has_staff(bot, uid):
             result['permission_users']=authorized_users(bot,uid,[],[])
         return result
     with closing(connect(bot)) as conn:
         if p['manage'] or p['broadcast'] or result['is_owner']:
+            from runners.ledger.storage import LedgerStore
+            result['broadcast_groups'] = LedgerStore.broadcast_groups(conn)
             result['message_groups'] = [dict(r) for r in conn.execute(
                 "SELECT chat_id,title FROM bot_chats WHERE is_active=1 AND chat_type IN ('group','supergroup')")]
         if p['broadcast'] and not p['manage']:
@@ -515,28 +519,40 @@ def save_customer(mgr, bot, uid, payload):
                 if not isinstance(rid, str) or not re.fullmatch('[a-zA-Z0-9_-]{1,32}', rid) or rid in seen:
                     raise ValueError('规则编号无效或重复')
                 seen.add(rid)
-                targets = item.get('groups')
-                if not isinstance(targets, list) or not targets or any(type(i) is not int or i not in active for i in targets):
+                targets = item.get('groups', [])
+                all_groups = section == 'replies' and boolean(item.get('all_groups', not targets))
+                if all_groups:
+                    targets = []
+                if not isinstance(targets, list) or (not targets and not all_groups) or any(type(i) is not int or i not in active for i in targets):
                     raise ValueError('请选择仍在使用的目标群组')
                 rule = dict(id=rid, title=text(item.get('title', ''), 100),
                             content=text(item.get('content'), 1500), groups=sorted(set(targets)),
                             enabled=boolean(item.get('enabled')),
                             author=old.get(rid, {}).get('author', uid))
-                if not rule['content'] and (section != 'ads' or not item.get('image')):
+                from customer_images import ad_path
+                image = item.get('image') or ''
+                if image and not ad_path(bot, image).is_file():
+                    raise ValueError('图片不存在，请重新上传')
+                rule['image'] = image
+                if section == 'replies':
+                    images = item.get('images', [image] if image else [])
+                    if not isinstance(images, list) or len(images) > 10:
+                        raise ValueError('自动回复最多选择10张图片')
+                    for ref in images:
+                        if not ref or not ad_path(bot, ref).is_file():
+                            raise ValueError('图片不存在，请重新上传')
+                    rule['images'] = images
+                    rule['image'] = images[0] if images else ''
+                if not rule['content'] and not rule['image']:
                     raise ValueError('消息内容不能为空')
                 # Editing a rule transfers responsibility to the currently authorized editor.
-                if any(item.get(k) != old.get(rid, {}).get(k) for k in ('title','content','groups','enabled','keyword','match','mode','at','interval','image')):
+                if any(item.get(k) != old.get(rid, {}).get(k) for k in ('title','content','groups','enabled','keyword','match','mode','at','interval','image','images','all_groups')):
                     rule['author'] = uid
                 if section == 'replies':
-                    rule.update(keyword=text(item.get('keyword'), 100), match=item.get('match'))
+                    rule.update(keyword=text(item.get('keyword'), 100), match=item.get('match'), all_groups=all_groups)
                     if not rule['keyword'] or rule['match'] not in ('exact', 'contains', 'prefix'):
                         raise ValueError('请输入关键词并选择匹配方式')
                 else:
-                    from customer_images import ad_path
-                    image = item.get('image') or ''
-                    if image and not ad_path(bot, image).is_file():
-                        raise ValueError('广告图片不存在，请重新上传')
-                    rule['image'] = image
                     mode = item.get('mode')
                     if mode not in ('once', 'daily', 'interval'):
                         raise ValueError('定时模式无效')
@@ -707,6 +723,25 @@ def action(mgr, bot, uid, name, payload):
     owner = uid == owner_id(bot)
     if name == 'overview':
         return overview(mgr, bot, uid)
+    if name == 'broadcastgroups' and bot['type'] == 'ledger':
+        p = CC.grants(bot, uid)
+        if not (p['manage'] or p['broadcast']):
+            raise PermissionError('没有管理或广播权限')
+        original = text(payload.get('original', ''), 30)
+        label = text(payload.get('name', ''), 30)
+        mode = payload.get('mode')
+        targets = payload.get('groups', [])
+        if mode not in ('save', 'delete') or (mode == 'delete' and not original):
+            raise ValueError('分组操作无效')
+        if mode == 'save' and (not label or any(ord(c) < 32 for c in label)):
+            raise ValueError('分组名称须为1至30个字符，不能换行')
+        if not isinstance(targets, list) or any(type(cid) is not int or cid >= 0 for cid in targets):
+            raise ValueError('目标群格式无效')
+        from runners.ledger.storage import LedgerStore
+        ledger_path(bot).parent.mkdir(parents=True, exist_ok=True)
+        with mgr.lock, closing(LedgerStore(ledger_path(bot))) as st:
+            st.edit_broadcast_group(label, original, targets, payload.get('snapshot'), delete=mode == 'delete')
+        return {}
     if name in ('tronkeys', 'tronquery') and bot['type'] == 'ledger':
         return tron_action(mgr, bot, uid, name, payload)
     if name in ('bills','statistics') and bot['type']=='ledger':
@@ -919,6 +954,13 @@ def action(mgr, bot, uid, name, payload):
 def handle_get(h, path):
     if not path.startswith('/miniapp/'):
         return False
+    if path == '/miniapp/ledger-setup':
+        if getattr(h.mgr, 'ledger_setup', None) and base_url(h.mgr):
+            page = Path(core.resource_path('ledger_setup.html'))
+            h._send(200, page.read_text(encoding='utf-8'), 'text/html; charset=utf-8')
+        else:
+            h._send(404, 'Not Found', 'text/plain; charset=utf-8')
+        return True
     if not re.fullmatch(r'/miniapp/[a-zA-Z0-9_-]{1,64}', path) or not base_url(h.mgr):
         h._send(404, 'Not Found', 'text/plain; charset=utf-8')
     else:
@@ -939,6 +981,25 @@ def handle_post(h, path):
     try:
         if not base_url(h.mgr):
             raise PermissionError('配置中心暂未启用')
+        if path == '/api/miniapp/ledger-setup':
+            service = getattr(h.mgr, 'ledger_setup', None)
+            if not service:
+                raise PermissionError('自助接入暂未启用')
+            length = int(h.headers.get('Content-Length', '0'))
+            if not 0 < length <= 8192:
+                raise ValueError('请求大小无效')
+            h.connection.settimeout(5)
+            body = json.loads(h.rfile.read(length))
+            h._body_read = True
+            if not isinstance(body, dict):
+                raise ValueError('请求格式无效')
+            source = body.get('source', '')
+            if not isinstance(source, str) or (source and not re.fullmatch(r'[a-zA-Z0-9_-]{1,64}', source)):
+                raise ValueError('无效的机器人入口')
+            args = (body.get('init_data'), body.get('token'))
+            bot = service.import_bot(*args, source) if source else service.import_bot(*args)
+            h._json({'ok': True, 'data': {'username': bot['username']}})
+            return True
         match = re.fullmatch(r'/api/miniapp/([a-zA-Z0-9_-]{1,64})/([a-z]+)', path)
         if not match:
             raise ValueError('请求路径无效')
@@ -963,6 +1024,9 @@ def handle_post(h, path):
                 result['data']['footer_text'] = h.mgr.cfg.get('miniapp_footer_text',DEFAULT_FOOTER)
             h._json(result,response['status'])
             return True
+        if bot['type'] == 'ledger' and (bot.get('managed_owner_mismatch')
+                or (match[2] != 'tronquery' and uid != owner_id(bot))):
+            raise PermissionError('配置中心仅对本机器人的拥有者开放')
         if not bot.get('remote') and not owner_id(bot):
             raise PermissionError('尚未激活，请先私聊机器人发送 /admin 激活码')
         if h.mgr.is_expired(bot):

@@ -12,7 +12,9 @@ import threading
 import time
 import copy
 import importlib
+from math import ceil
 from datetime import datetime, timedelta, timezone
+from html import escape
 
 import core
 from core import TgAPI, TgError, gen_code, gen_id, load_json, log, save_json
@@ -46,6 +48,32 @@ DURATIONS = [
 ]
 DURATION_MAP = {k: (label, days) for k, label, days in DURATIONS}
 DEFAULT_DURATION = 'forever'
+
+GROUP_ADMIN_DEFAULTS = dict.fromkeys((
+    'can_manage_chat', 'can_change_info', 'can_send_welcome_messages',
+    'can_delete_messages', 'can_restrict_members', 'can_invite_users', 'can_pin_messages',
+    'can_post_stories', 'can_edit_stories', 'can_delete_stories', 'can_manage_video_chats',
+    'can_manage_tags', 'is_anonymous', 'can_promote_members',
+), True)
+
+
+def ensure_group_admin_defaults(api, current=None):
+    if current is None:
+        current = api.call('getMyDefaultAdministratorRights', for_channels=False, _attempts=1, _timeout=6)
+    if not isinstance(current, dict):
+        raise TgError('Telegram 未返回群管理员权限')
+    rights = {**current, **GROUP_ADMIN_DEFAULTS}
+    if rights != current:
+        api.call('setMyDefaultAdministratorRights', for_channels=False, rights=rights, _attempts=1, _timeout=6)
+
+
+def configure_new_bot_group_admin_defaults(api, username):
+    try:
+        ensure_group_admin_defaults(api)
+    except TgError:
+        log('[@%s] 设置群管理员默认权限失败' % username)
+
+
 # 机器人划给商户时要清掉的商城配置 —— 别把自己（或上一个人）的
 # 收款地址、上游 Key、通知群带过去。不清的话，商户在自己后台点一下
 # 「配置」就全看见了，收款地址还会把钱收进别人口袋。
@@ -88,6 +116,7 @@ class BotManager:
         self.cfg = cfg
         self.lock = threading.RLock()
         self._add_lock = threading.Lock()
+        self._lifecycle_lock = threading.RLock()
         self.bots = []          # 列表，保持添加顺序
         self.runners = {}       # id -> Runner 实例
         self.watchdog_stop = threading.Event()
@@ -166,12 +195,12 @@ class BotManager:
 
     # -------- 增删改 --------
     def add(self, note, token, bot_type=DEFAULT_TYPE, duration=DEFAULT_DURATION,
-            mid='', remote=False, node_id=None):
+            mid='', remote=False, node_id=None, *, managed=None):
         with self._add_lock:
-            return self._add(note,token,bot_type,duration,mid,remote,node_id)
+            return self._add(note,token,bot_type,duration,mid,remote,node_id,managed)
 
     def _add(self, note, token, bot_type=DEFAULT_TYPE, duration=DEFAULT_DURATION,
-             mid='', remote=False, node_id=None):
+             mid='', remote=False, node_id=None, managed=None):
         """加一个机器人。
 
         remote=True = 「客户自建」：跑在客户自己的服务器上，
@@ -200,12 +229,17 @@ class BotManager:
             if b.get('token') == token:
                 return None, '这个 token 已经添加过了（备注：%s）' % (b.get('note') or '无')
 
+        api = TgAPI(token)
         try:
-            me = TgAPI(token).call('getMe')
+            me = api.call('getMe', **({'_attempts': 1, '_timeout': 6} if managed else {}))
         except TgError as e:
             return None, '验证失败：%s' % e
         except Exception as e:
             return None, '验证失败：%s' % e
+
+        if managed and (me.get('id') != managed['telegram_id'] or
+                        any(str(b['token']).partition(':')[0] == str(me['id']) for b in self.bots)):
+            return None, '机器人身份不符，或该机器人已登记'
 
         bid = gen_id()
         while self.find(bid):
@@ -240,6 +274,15 @@ class BotManager:
             'status': 'starting',
             'error': '',
         }
+        if managed:
+            owner = managed['owner']
+            uid, name = owner['id'], core.raw_name(owner)
+            bot.update(managed_telegram_id=managed['telegram_id'], self_service_hub=managed['hub'],
+                       referral_parent=managed['parent'], owner_id=uid, admin_ids=[uid],
+                       admin_name=name, admin_names={str(uid): name},
+                       admin_username=owner.get('username', ''), bound_at=bot['created'])
+            if not managed['native']:
+                bot['imported_token'] = True
         if node_id:
             bot.update(node_id=node_id,node_pending=True)
             with self.lock:
@@ -250,6 +293,7 @@ class BotManager:
             except NodeError:
                 bot.update(status='error',error='部署结果待确认，请重试部署；不会在本机启动')
                 self.save()
+            configure_new_bot_group_admin_defaults(api, bot['username'])
             return bot,None
         if os.environ.get('PANEL_INSTANCE_CHILD') != '1':
             from bot_instances import provision
@@ -261,6 +305,7 @@ class BotManager:
         with self.lock:
             self.bots.append(bot)
             self.save()
+        configure_new_bot_group_admin_defaults(api, bot['username'])
         self.start_bot(bid)
         log('已添加%s：%s (@%s) 时长 %s'
             % (type_name(bot_type), bot['note'], bot['username'], duration_label(duration)))
@@ -674,6 +719,10 @@ class BotManager:
         return True, None
 
     def remove(self, bid):
+        with self._lifecycle_lock:
+            return self._remove(bid)
+
+    def _remove(self, bid):
         # ★ 必须等线程真的退出再删文件 —— 否则 sqlite 还开着，
         #   Windows 上删不掉，账本会留在硬盘上（商户数据泄露）
         #   ★ 拿 stop_bot 返回的对象去等，不能按 bid 查（那时已经摘掉了）
@@ -778,7 +827,7 @@ class BotManager:
         # ★★ 「客户自建」的**绝对不能跑**：客户的机器上已经在跑了，
         #    同一个 token 两边同时 getUpdates = 409 冲突，两边都收不到消息。
         #    它只靠客户那边主动回传（见 runners/ledger/api.py）。
-        if b.get('remote') or b.get('node_id'):
+        if b.get('remote') or b.get('node_id') or b.get('managed_owner_mismatch'):
             return False
         return self.is_expired(b) or bool(b.get('enabled', True))
 
@@ -815,17 +864,23 @@ class BotManager:
         for bid in to_expire:
             self._expire_bot(bid)
         for bid in to_delete:
-            b = self.find(bid)
-            log('机器人 %s 停用已满 %d 天，自动删除'
-                % ((b or {}).get('note') or bid, GRACE_DAYS))
-            self.remove(bid)
+            with self._lifecycle_lock:
+                b = self.find(bid)
+                if b and self.is_expired(b) and 0 < self.delete_deadline(b) <= time.time():
+                    log('机器人 %s 停用已满 %d 天，自动删除' % (b.get('note') or bid, GRACE_DAYS))
+                    self.remove(bid)
 
         return len(to_expire), len(to_delete)
 
     def _expire_bot(self, bid):
-        b = self.find(bid)
-        if not b:
-            return
+        with self.lock:
+            b = self.find(bid)
+            if not b or not self.is_expired(b) or b.get('expired_at'):
+                return
+            b['expired_at'] = int(time.time())
+            b['enabled'] = False
+            b['status'] = 'expired'
+            self.save()
         # 先通知所有使用者（这时候机器人还能发消息）
         r = self.runners.get(bid)
         if r:
@@ -836,12 +891,6 @@ class BotManager:
                     '这个机器人会被自动删除。' % GRACE_DAYS)
             except Exception as e:
                 log('发送到期通知失败：%s' % e)
-
-        with self.lock:
-            b['expired_at'] = int(time.time())
-            b['enabled'] = False
-            b['status'] = 'expired'
-            self.save()
 
         # ★ 故意不停线程 —— 线程要留着，好在有人发消息时回「已到期」
         log('机器人 %s 已到期，暂停使用（%d 天内可恢复）'
@@ -855,7 +904,9 @@ class BotManager:
     def check_renewal_reminders(self):
         now = time.time()
         local = datetime.fromtimestamp(now, RENEWAL_TZ)
-        if local.hour != 12 or local.minute != 0:
+        noon = local.hour == 12 and local.minute == 0
+        service = getattr(self, 'ledger_setup', None)
+        if not noon and not service:
             return 0
         today = local.date().isoformat()
         sent = 0
@@ -868,14 +919,23 @@ class BotManager:
                     continue
                 expiry = int(b.get('expire_at') or 0)
                 owner = int(b.get('owner_id') or next(iter(b.get('admin_ids') or []), 0))
-                if owner <= 0 or expiry <= time.time() or b.get('expired_at') or b.get('renewal_notice_date') == today:
+                remaining = expiry - time.time()
+                if owner <= 0 or remaining <= 0 or b.get('expired_at') or b.get('managed_owner_mismatch'):
                     continue
                 deadline = datetime.fromtimestamp(expiry, RENEWAL_TZ)
-                if (deadline.date() - local.date()).days > 7:
-                    continue
-                # Persist the daily claim before sending, including uncertain
+                clone = bool(service and service.address and b.get('managed_telegram_id')
+                             and service.managed(bid, owner))
+                if clone:
+                    hours = 21 if b.get('duration') == '1d' else 24
+                    if remaining > hours * 3600 or b.get('renewal_notice_expiry') == expiry:
+                        continue
+                    b['renewal_notice_expiry'] = expiry
+                else:
+                    if not noon or b.get('renewal_notice_date') == today or (deadline.date() - local.date()).days > 7:
+                        continue
+                    b['renewal_notice_date'] = today
+                # Persist the reminder claim before sending, including uncertain
                 # network outcomes, so a restart cannot send the same notice twice.
-                b['renewal_notice_date'] = today
                 self.save()
                 name = '@' + b['username'] if b.get('username') else b.get('name') or '您的机器人'
                 text = ('⏰ 机器人续费提醒\n\n'
@@ -883,11 +943,19 @@ class BotManager:
                         '您的机器人即将到期，请及时联系服务商续费，以免影响使用。'
                         % (name, deadline.strftime('%Y-%m-%d %H:%M')))
                 try:
-                    result = TgAPI(b['token']).call('sendMessage', chat_id=owner, text=text,
-                                                  _attempts=1, _timeout=15)
+                    if clone:
+                        text = ('🛎 <b>到期提醒</b>\n'
+                                '┗ 您的机器人 %s 将于 <b>%s</b> 到期\n'
+                                '┗ 剩余 <b>%d</b> 天\n\n'
+                                '👇 续费请点击下方按钮：[自助续费]'
+                                % (escape(name), deadline.strftime('%Y-%m-%d %H:%M'), ceil(remaining / 86400)))
+                        result = service.send_renewal_reminder(b, owner, text)
+                    else:
+                        result = TgAPI(b['token']).call('sendMessage', chat_id=owner, text=text,
+                                                      _attempts=1, _timeout=15)
                     sent += bool(result)
                 except Exception as exc:
-                    log('续费提醒发送未确认（%s）：%s；当天不重复发送' % (bid, type(exc).__name__))
+                    log('续费提醒发送未确认（%s）：%s' % (bid, type(exc).__name__))
         return sent
 
     def _watchdog(self):

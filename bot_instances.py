@@ -175,6 +175,13 @@ class InstanceRunner(threading.Thread):
 
     def run(self):
         environment = dict(os.environ, PANEL_INSTANCE_CHILD='1')
+        service = getattr(self.mgr, 'ledger_service', None)
+        if service and self.bot['type'] == 'ledger':
+            from ledger_service import relay_key
+            hub_id, username, port, key = service
+            environment.update(PANEL_LEDGER_HUB=username, PANEL_LEDGER_SERVICE_PORT=str(port),
+                               PANEL_LEDGER_SERVICE_KEY=relay_key(key, self.bid),
+                               PANEL_LEDGER_SERVICE_MAIN='1' if self.bid == hub_id else '0')
         try:
             with (self.directory / 'process.log').open('ab') as output:
                 self.process = subprocess.Popen([sys.executable, '-u', str(self.directory / 'instance_worker.py')],

@@ -160,7 +160,7 @@ class TgError(Exception):
 # ================= Telegram API =================
 # 这些方法发出去的是「消息」，发完要顺手归档一份（机器人收不到自己发的）
 SEND_METHODS = ('sendMessage', 'sendPhoto', 'sendDocument', 'sendVideo',
-                'sendVoice', 'sendAudio', 'sendAnimation', 'sendSticker')
+                'sendVoice', 'sendAudio', 'sendAnimation', 'sendSticker', 'sendMediaGroup')
 
 
 class TgAPI:
@@ -215,6 +215,9 @@ class TgAPI:
         raise TgError('多次重试仍失败：%s' % last_err)
 
     def call_file(self, method, field, filename, fileobj, **params):
+        return self.call_files(method, {field: (filename, fileobj)}, **params)
+
+    def call_files(self, method, files, *, _attempts=3, _timeout=120, **params):
         """上传文件（sendPhoto / sendDocument 用）。
 
         `call()` 走 JSON 发不了图，这个走 multipart。
@@ -222,16 +225,17 @@ class TgAPI:
         """
         url = API_URL.format(token=self.token, method=method)
         last_err = None
-        for attempt in range(3):
+        for attempt in range(_attempts):
             try:
-                if hasattr(fileobj, 'seek'):
-                    fileobj.seek(0)
+                for _, fileobj in files.values():
+                    if hasattr(fileobj, 'seek'):
+                        fileobj.seek(0)
                 r = self.session.post(url, data=params,
-                                      files={field: (filename, fileobj)},
-                                      timeout=120)
+                                      files=files,
+                                      timeout=_timeout)
             except requests.RequestException as e:
                 last_err = e
-                if attempt == 2:
+                if attempt == _attempts - 1:
                     raise TgError('上传失败：%s' % e)
                 time.sleep(3)
                 continue
@@ -239,7 +243,7 @@ class TgAPI:
                 data = r.json()
             except ValueError:
                 last_err = r.text[:200]
-                if attempt == 2:
+                if attempt == _attempts - 1:
                     raise TgError('上传返回异常：%s' % last_err)
                 time.sleep(3)
                 continue
@@ -749,11 +753,18 @@ class BaseRunner(threading.Thread):
             except Exception as e:
                 log('[%s] 预热消息记录失败：%s' % (self.note(), e))
 
+        allowed_updates = self.allowed_updates
+        forward_service = None
+        if self.bot.get('type') == 'ledger' and os.environ.get('PANEL_LEDGER_SERVICE_PORT'):
+            from ledger_service import forward
+            forward_service = forward
+            if os.environ.get('PANEL_LEDGER_SERVICE_MAIN') == '1':
+                allowed_updates = [*allowed_updates, 'managed_bot']
         while not self.stop_evt.is_set():
             try:
                 updates = self.api.call('getUpdates', offset=self.offset,
                                         timeout=self.poll_timeout,
-                                        allowed_updates=self.allowed_updates)
+                                        allowed_updates=allowed_updates)
             except TgError as e:
                 msg = str(e)
                 if '409' in msg or 'terminated by other' in msg:
@@ -773,6 +784,15 @@ class BaseRunner(threading.Thread):
 
             self.received_updates += len(updates or [])
             for u in updates or []:
+                if forward_service:
+                    try:
+                        handled = forward_service(u, self.bid)
+                    except OSError:
+                        self.stop_evt.wait(1)
+                        break
+                    if handled:
+                        self.offset = u['update_id'] + 1
+                        continue
                 self.offset = u['update_id'] + 1
                 # ★ 定制文件先过一遍：返回 True = 它自己处理完了，
                 #   不再走默认流程。offset 上面已经推过，continue 是安全的

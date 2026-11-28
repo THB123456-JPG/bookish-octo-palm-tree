@@ -13,9 +13,9 @@ from urllib.request import urlopen
 
 ROOT = Path('/home/ubuntu/tgpanel')
 ROOT_SOURCES = set(('主程序.py archive.py bot_instances.py core.py customer_config.py '
-    'customer_images.py customer_ui.py instance_worker.py login_log.py manager.py '
+    'customer_images.py customer_ui.py instance_worker.py ledger_service.py login_log.py manager.py '
     'merchants.py miniapp.py nodes.py node_worker.py panel.py runtime_cleanup.py server_monitor.py solo_pack.py totp.py tron.py '
-    'messages_page.html miniapp_page.html panel_page.html requirements.txt').split())
+    'ledger_setup.html messages_page.html miniapp_page.html panel_page.html requirements.txt').split())
 PUBLIC_FILES = {'_deploy_server.py', 'tools/source_release.py', 'tools/check_isolated_load.py',
     'README.md', 'CUSTOMER_MINIAPP.md', 'LOCAL_WORKFLOW.md', '优化检查报告.md',
     '使用说明.txt', '记账机器人_客户使用说明.txt', '功能清单.txt', '独立实例运行.md', 'node_install.sh', '运行服务器接入.md'}
@@ -23,7 +23,7 @@ TESTS = ['_test_renewal', '_test_source_release', '_test_panel_login_security', 
     '_test_client_onboarding', '_test_customer_config', '_test_currency_settlement', '_test_miniapp', '_test_customer_ui',
     '_test_personnel', '_test_disable_cutoff', '_test_entry_formats', '_test_personal_pricing',
     '_test_owner_statistics', '_test_group_ready', '_test_hosted_mode', '_test_solo_config',
-    '_test_miniapp_scope', '_test_tron_miniapp', '_test_bank_lookup']
+    '_test_miniapp_scope', '_test_tron_miniapp', '_test_bank_lookup', '_test_ledger_service']
 
 
 def allowed(name):

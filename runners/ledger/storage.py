@@ -128,6 +128,15 @@ class LedgerStore:
     def init_schema(self) -> None:
         self.conn.executescript(
             """
+            CREATE TABLE IF NOT EXISTS broadcast_group_names (
+                label TEXT PRIMARY KEY
+            );
+
+            CREATE TABLE IF NOT EXISTS broadcast_group_labels (
+                chat_id INTEGER PRIMARY KEY,
+                label TEXT NOT NULL
+            );
+
             CREATE TABLE IF NOT EXISTS chat_settings (
                 chat_id INTEGER PRIMARY KEY,
                 rate TEXT NOT NULL DEFAULT '1.0000',
@@ -351,6 +360,48 @@ class LedgerStore:
             )
         )
 
+    def set_broadcast_group(self, chat_id: int, label: str) -> None:
+        with self.conn:
+            self.conn.execute("INSERT OR IGNORE INTO broadcast_group_names VALUES (?)", (label,))
+            self.conn.execute(
+                "INSERT INTO broadcast_group_labels VALUES (?, ?) "
+                "ON CONFLICT(chat_id) DO UPDATE SET label=excluded.label", (chat_id, label))
+
+    def broadcast_group_labels(self) -> dict[int, str]:
+        return dict(self.conn.execute("SELECT chat_id, label FROM broadcast_group_labels"))
+
+    @staticmethod
+    def broadcast_groups(conn):
+        tables = {r[0] for r in conn.execute("SELECT name FROM sqlite_master WHERE type='table'")}
+        labels = dict(conn.execute("SELECT chat_id,label FROM broadcast_group_labels")) if 'broadcast_group_labels' in tables else {}
+        names = {r[0] for r in conn.execute("SELECT label FROM broadcast_group_names")} if 'broadcast_group_names' in tables else set()
+        return [dict(name=name, groups=sorted(cid for cid, label in labels.items() if label == name))
+                for name in sorted(names | set(labels.values()))]
+
+    def edit_broadcast_group(self, name, original, targets, snapshot, delete=False):
+        with self.conn:
+            self.conn.execute("BEGIN IMMEDIATE")
+            current = self.broadcast_groups(self.conn)
+            if snapshot != current:
+                raise ValueError('广播分组已被修改，请刷新后重试')
+            names = {g['name'] for g in current}
+            if original and original not in names:
+                raise ValueError('分组不存在，请刷新后重试')
+            if not delete and name != original and name in names:
+                raise ValueError('分组名称已存在')
+            active = {r['chat_id'] for r in self.list_active_bot_groups()}
+            if not delete and not set(targets) <= active:
+                raise ValueError('目标群已失效，请刷新后重试')
+            self.conn.executemany("INSERT OR IGNORE INTO broadcast_group_names VALUES (?)", [(n,) for n in names])
+            if original:
+                self.conn.execute("DELETE FROM broadcast_group_labels WHERE label=?", (original,))
+                self.conn.execute("DELETE FROM broadcast_group_names WHERE label=?", (original,))
+            if not delete:
+                self.conn.execute("INSERT OR IGNORE INTO broadcast_group_names VALUES (?)", (name,))
+                self.conn.executemany(
+                    "INSERT INTO broadcast_group_labels VALUES (?,?) ON CONFLICT(chat_id) DO UPDATE SET label=excluded.label",
+                    [(cid, name) for cid in set(targets)])
+
     def deactivate_bot_chat(self, chat_id: int) -> None:
         with self.conn:
             self.conn.execute("UPDATE bot_chats SET is_active = 0 WHERE chat_id = ?", (chat_id,))
@@ -370,6 +421,10 @@ class LedgerStore:
                 "INSERT OR IGNORE INTO bot_chats (chat_id, title, chat_type, is_active, updated_at) "
                 "VALUES (?, ?, 'supergroup', 1, ?)", (new_id, title, self._now()),
             )
+            self.conn.execute(
+                "INSERT OR IGNORE INTO broadcast_group_labels SELECT ?, label "
+                "FROM broadcast_group_labels WHERE chat_id=?", (new_id, old_id))
+            self.conn.execute("DELETE FROM broadcast_group_labels WHERE chat_id=?", (old_id,))
 
     def ensure_chat(self, chat_id: int) -> None:
         self.conn.execute(

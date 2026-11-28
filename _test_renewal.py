@@ -75,6 +75,16 @@ class RenewalTests(unittest.TestCase):
             self.assertIn('整数', error)
             self.assertEqual(self.bot, before)
 
+    def test_pause_and_resume_preserve_expiry(self):
+        expiry = self.bot['expire_at']
+        with patch('manager.time.time', return_value=self.now):
+            self.assertEqual(self.mgr.set_enabled(self.bot['id'], False), (True, None))
+            self.assertFalse(self.bot['enabled'])
+            self.assertEqual(self.bot['expire_at'], expiry)
+            self.assertEqual(self.mgr.set_enabled(self.bot['id'], True), (True, None))
+        self.assertTrue(self.bot['enabled'])
+        self.assertEqual(self.bot['expire_at'], expiry)
+
     def test_expired_renewal_starts_now_and_forever_remains_unlimited(self):
         self.bot.update(expire_at=self.now - 4 * 86400, expired_at=self.now - 86400, enabled=False)
         self.extend('30d')
@@ -164,6 +174,50 @@ class RenewalTests(unittest.TestCase):
             with self.assertRaises(OSError):
                 self.tick()
         self.send.assert_not_called()
+
+    def setup_clone_reminder(self):
+        from ledger_service import LedgerService
+        hub = dict(id='hub', username='HubBot', token='456:FAKE_HUB')
+        self.bot.update(managed_telegram_id=123, self_service_hub='HubBot')
+        self.mgr.ledger_setup = LedgerService(self.mgr, hub, 999, address='mock-address')
+        self.mgr.save()
+
+    def test_clone_trial_reminder_is_delayed_and_deduped_per_expiry(self):
+        self.setup_clone_reminder()
+        self.bot.update(duration='1d', expire_at=self.now + 86400)
+        due = self.now + 3 * 3600
+        self.assertEqual(self.tick(due - 1), 0)
+        self.assertEqual(self.tick(due), 1)
+        payload = self.send.call_args.kwargs
+        self.assertEqual(payload['chat_id'], 111)
+        self.assertEqual(payload['parse_mode'], 'HTML')
+        self.assertIn('🛎 <b>到期提醒</b>\n┗ 您的机器人 @fake_customer_bot 将于 <b>2026-10-24 12:00</b> 到期',
+                      payload['text'])
+        self.assertIn('┗ 剩余 <b>1</b> 天\n\n👇 续费请点击下方按钮：[自助续费]', payload['text'])
+        self.assertEqual(payload['reply_markup']['inline_keyboard'][0][0],
+                         {'text': '自助续费', 'callback_data': 'lr:plans:renewal_test'})
+        self.assertEqual(self.tick(due + 3600), 0)
+        saved = BotManager({}).find(self.bot['id'])
+        self.assertEqual(saved['renewal_notice_expiry'], self.bot['expire_at'])
+        self.bot.update(duration='30d', expire_at=self.now + 30 * 86400)
+        self.assertEqual(self.tick(self.bot['expire_at'] - 86401), 0)
+        self.assertEqual(self.tick(self.bot['expire_at'] - 86400), 1)
+
+    def test_blocked_child_reminder_falls_back_with_link_to_that_child(self):
+        self.setup_clone_reminder()
+        self.bot['expire_at'] = self.now + 3600
+        self.send.side_effect = [core.TgError('403 bot was blocked by the user'), {'message_id': 2}]
+        self.assertEqual(self.tick(), 1)
+        button = self.send.call_args.kwargs['reply_markup']['inline_keyboard'][0][0]
+        self.assertEqual(button, {'text': '自助续费', 'url': 'https://t.me/fake_customer_bot?start=renew'})
+
+    def test_paused_clone_reminder_links_to_running_hub_if_needed(self):
+        self.setup_clone_reminder()
+        self.bot.update(enabled=False, expire_at=self.now + 3600)
+        self.send.side_effect = [core.TgError('403 bot was blocked by the user'), {'message_id': 2}]
+        self.assertEqual(self.tick(), 1)
+        button = self.send.call_args.kwargs['reply_markup']['inline_keyboard'][0][0]
+        self.assertEqual(button, {'text': '自助续费', 'url': 'https://t.me/HubBot?start=pay_renewal_test'})
 
     def test_noon_scheduler_wakes_at_noon_instead_of_five_minutes_later(self):
         self.mgr.watchdog_stop = Mock()

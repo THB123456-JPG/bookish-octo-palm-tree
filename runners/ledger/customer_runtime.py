@@ -5,7 +5,7 @@ import sqlite3
 import threading
 import time
 import uuid
-from contextlib import closing, nullcontext
+from contextlib import ExitStack, closing, nullcontext
 from datetime import datetime, timedelta, timezone
 from decimal import Decimal
 from html import escape
@@ -78,7 +78,7 @@ class CustomerRuntime:
         st, cfg = self.r.store, self.sync()
         row = st.conn.execute('SELECT title FROM bot_chats WHERE chat_id=?', (cid,)).fetchone()
         if cfg['features']['title_notice'] and row and row[0] != chat.get('title'):
-            self.notify(cid, '群名变更：%s → %s' % (escape(row[0] or ''), escape(chat.get('title') or '')))
+            self.r.send_html(cid, '修改前：%s\n修改后：%s' % (escape(row[0] or '未记录'), escape(chat.get('title') or '')))
         if actor and cfg['features']['user_notice']:
             old = st.conn.execute('SELECT username,display_name FROM known_users WHERE chat_id=? AND user_id=?', (cid, actor.user_id)).fetchone()
             if old and (old[0], old[1]) != (actor.username, actor.display_name):
@@ -224,12 +224,31 @@ class CustomerRuntime:
         if now - self.replied.get(cid, -10) < 2 or self.r.expired():
             return
         for rule in CC.settings(self.r.bot)['replies']:
-            if not rule['enabled'] or cid not in rule['groups'] or not authorized(self.r.bot, rule['author']):
+            if cid >= 0 or not rule['enabled'] or (not rule.get('all_groups', not rule['groups']) and cid not in rule['groups']) or not authorized(self.r.bot, rule['author']):
                 continue
             hit = any(text == keyword if rule['match'] == 'exact' else (keyword in text if rule['match'] == 'contains' else text.startswith(keyword)) for keyword in rule['keyword'].split())
             if hit:
                 self.replied[cid] = now
-                self.r.send(cid, rule['content'], reply_to_message_id=mid)
+                images = rule.get('images', [rule['image']] if rule.get('image') else [])
+                if len(images) > 1:
+                    from customer_images import ad_path
+                    with ExitStack() as stack:
+                        files = {f'photo{i}': (f'reply{i}.jpg', stack.enter_context(ad_path(self.r.bot, ref).open('rb')))
+                                 for i, ref in enumerate(images)}
+                        media = [dict(type='photo', media=f'attach://photo{i}') for i in range(len(images))]
+                        media[0]['caption'] = rule['content'][:1024]
+                        self.r.api.call_files('sendMediaGroup', files, chat_id=cid, media=json.dumps(media))
+                    if len(rule['content']) > 1024:
+                        self.r.send(cid, rule['content'][1024:])
+                elif images:
+                    from customer_images import ad_path
+                    with ad_path(self.r.bot, rule['image']).open('rb') as image:
+                        self.r.api.call_file('sendPhoto', 'photo', 'reply.jpg', image,
+                                             chat_id=cid, caption=rule['content'][:1024])
+                    if len(rule['content']) > 1024:
+                        self.r.send(cid, rule['content'][1024:])
+                else:
+                    self.r.send(cid, rule['content'])
                 return
 
     def addresses(self, cid):

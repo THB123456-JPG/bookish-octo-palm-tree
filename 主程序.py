@@ -160,6 +160,8 @@ def main():
     print()
 
     threading.Thread(target=httpd.serve_forever, daemon=True).start()
+    from ledger_service import start_service
+    ledger_service = start_service(mgr)
     mgr.start_all()
     mgr.start_watchdog()      # 到期检查：到点停用，停用满 7 天自动删除
     mgr.server_monitor = ServerMonitor(mgr).start()
@@ -176,6 +178,10 @@ def main():
     except KeyboardInterrupt:
         print('\n正在停止…')
         mgr.stop_all()
+        if ledger_service:
+            ledger_service.scanner_stop.set()
+            ledger_service.shutdown()
+            ledger_service.server_close()
         mgr.nodes.close()
         mgr.server_monitor.close()
         httpd.shutdown()

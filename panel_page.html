@@ -1079,7 +1079,7 @@ function statusTag(b){
   //   不然会挂个「已停止」的牌子，看着像坏了
   if(b.remote) return '<span class="tag wait" title="跑在客户自己的服务器上，'
     + '本面板不运行它。消息由它回传过来。">客户自建</span>';
-  if(!b.enabled) return '<span class="tag off">已停用</span>';
+  if(!b.enabled) return '<span class="tag off">已暂停</span>';
   if(b.status==='running') return '<span class="tag ok">● 运行中</span>';
   if(b.status==='starting') return '<span class="tag wait">启动中</span>';
   if(b.status==='conflict') return '<span class="tag err">冲突</span>';
@@ -1168,9 +1168,9 @@ function renderTable(bots, target, statLabel, extra){
       +'<td>'+expireCell(b)+'</td>'
       + (statLabel ? '<td>'+b.stat+'</td>' : '')
       +'<td style="white-space:nowrap">'
-        // ★ 管理员的按钮只剩：续期 +（商城才有配置）+ 备注 + 删除
-        //   用户 2026-09-29 明确要求。撤掉的三个（接口都还在，只是不显示）：
-        //     · 启用 / 停用   —— 想停就删，或者等它到期
+        // ★ 管理员操作：续期 + 暂停/开启 +（商城才有配置）+ 备注 + 删除
+        //   用户 2026-10-31 要求恢复启停，并合并成一个按状态切换的按钮。
+        //   仍不显示的两个接口：
         //     · 换绑定码      —— 绑定码列照常显示、照常能复制，只是不能再生成新的
         //     · 🔑 Token      —— 换 token 现在只有商户后台能操作
         + (ME.role === 'admin'
@@ -1178,6 +1178,10 @@ function renderTable(bots, target, statLabel, extra){
                 ? '<button class="sm" onclick="openExt(\''+b.id+'\',\''+jsq(b.note)+'\')">续期恢复</button> '
                 : '<button class="gray sm" onclick="openExt(\''+b.id+'\',\''+jsq(b.note)+'\')">续期</button> ')
               +(extra ? extra(b) : '')
+              +(!b.expired&&!b.remote&&!b.node_id
+                ? '<button class="gray sm" onclick="act(\''+jsq(b.id)+'\',\''
+                  +(b.enabled?'disable':'enable')+'\')">'+(b.enabled?'暂停':'开启')+'</button> '
+                : '')
               +(b.type === 'ledger'&&!b.node_id
                 ? '<button class="gray sm" onclick="soloZip(\''+b.id+'\',\''
                   + jsq(b.note) + '\')" title="仅下载安装包，不改变运行位置和权限">'
@@ -1880,14 +1884,15 @@ function addBot(){
     }).catch(function(){toast('创建结果未确认，请刷新机器人列表核对');refresh();});
 }
 
-/* 通用的「对机器人做个动作」。
-   ⚠️ 用户 2026-09-29 把「启用 / 停用 / 换绑定码」的按钮从机器人列表撤了
-   （他说操作里只留 续期 / 备注 / 删除），所以现在**没有按钮调用它**。
-   函数和接口都留着 —— 想加回来，把按钮加回 renderTable 的操作列就行。 */
+/* 通用的「对机器人做个动作」。 */
 function act(id, action){
   if(action==='newcode' && !confirm('换绑定码会解除当前使用者的绑定，确定吗？')) return;
   api('/api/bots/'+id+'/'+action, {method:'POST',signal:AbortSignal.timeout(35000)})
-    .then(function(d){ if(!d.ok){toast(d.error||'操作失败');return;} toast('已处理'); refresh(); }).catch(function(){});
+    .then(function(d){
+      if(!d.ok){toast(d.error||'操作失败');return;}
+      toast(action==='disable'?'已暂停':action==='enable'?'已开启':'已处理');
+      refresh();
+    }).catch(function(){});
 }
 
 function delBot(id, note){

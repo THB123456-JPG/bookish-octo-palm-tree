@@ -166,6 +166,8 @@ class Reporter:
             uid = miniapp.identity(body.get('init_data'), bot['token'])
             if not miniapp.owner_id(bot):
                 raise PermissionError('尚未激活，请先私聊机器人发送 /admin 激活码')
+            if job['action'] != 'tronquery' and uid != miniapp.owner_id(bot):
+                raise PermissionError('配置中心仅对本机器人的拥有者开放')
             data = miniapp.action(self.runner.mgr, bot, uid, job['action'], body.get('payload', {}))
             result, status = dict(ok=True, data=data), 200
         except PermissionError as e:

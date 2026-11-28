@@ -1,0 +1,68 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<meta name="referrer" content="no-referrer">
+<meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src https://telegram.org 'unsafe-inline'; style-src 'unsafe-inline'; connect-src 'self'; base-uri 'none'; form-action 'none'">
+<title>接入记账机器人</title>
+<script src="https://telegram.org/js/telegram-web-app.js"></script>
+<style>
+body{margin:0;padding:24px;background:var(--tg-theme-bg-color,#fff);color:var(--tg-theme-text-color,#172128);font:16px system-ui,sans-serif}
+main{max-width:480px;margin:auto}h1{font-size:24px}
+p{line-height:1.55}a{color:var(--tg-theme-link-color,#125c9d)}
+label{display:block;font-weight:600;margin-bottom:8px}
+input,button{box-sizing:border-box;width:100%;border-radius:10px;padding:12px;font:inherit}
+input{border:1px solid #88939f;background:transparent;color:inherit}
+button{margin-top:12px;border:0;background:var(--tg-theme-button-color,#1769b1);color:var(--tg-theme-button-text-color,#fff);font-weight:600;cursor:pointer}
+button:disabled{opacity:.6;cursor:default}
+</style>
+</head>
+<body>
+<main>
+<h1>使用已有 Token</h1>
+<ol>
+<li>打开 <a href="https://t.me/BotFather" id="botfather">BotFather</a>。已有机器人可用 <code>/token</code> 获取 Token。</li>
+<li>需要新建时，发送 <code>/newbot</code>，填写机器人名称和用户名。</li>
+<li>复制 BotFather 返回的 Token，粘贴到下方并提交。</li>
+</ol>
+<p>机器人正在别处运行时，先停止原服务再接入。</p>
+<form id="setup" autocomplete="off">
+<label for="token">机器人 Token</label>
+<input id="token" type="password" required maxlength="160" spellcheck="false" autocapitalize="none">
+<button id="submit" type="submit">验证并开通 24 小时试用</button>
+</form>
+<p id="result" role="status"></p>
+<p><a id="open" hidden>进入我的机器人</a></p>
+</main>
+<script>
+const tg=window.Telegram?.WebApp, form=document.querySelector('#setup'),
+input=document.querySelector('#token'), submit=document.querySelector('#submit'),
+result=document.querySelector('#result'), open=document.querySelector('#open'),
+source=new URLSearchParams(location.search).get('source')||'';
+tg?.ready();
+function telegramLink(link){
+ link.addEventListener('click',event=>{
+  if(tg?.openTelegramLink){event.preventDefault();tg.openTelegramLink(link.href)}
+ });
+}
+telegramLink(document.querySelector('#botfather'));telegramLink(open);
+if(!tg?.initData){submit.disabled=true;result.textContent='请从 Telegram 机器人的「克隆同款」打开此页面。'}
+form.addEventListener('submit',async event=>{
+ event.preventDefault();submit.disabled=true;result.textContent='正在验证 Token 并部署，请稍候…';
+ try{
+  const response=await fetch('/api/miniapp/ledger-setup',{
+   method:'POST',headers:{'Content-Type':'application/json'},cache:'no-store',
+   body:JSON.stringify({init_data:tg.initData,token:input.value.trim(),...(source?{source}:{})})
+  });
+  const data=await response.json();
+  if(!response.ok||!data.ok)throw Error(data.error||'开通失败，请稍后重试。');
+  open.href='https://t.me/'+encodeURIComponent(data.data.username);
+  open.hidden=false;
+  form.hidden=true;result.textContent='已开通 24 小时免费试用。';
+ }catch(error){result.textContent=error.message;submit.disabled=false}
+ finally{input.value=''}
+});
+</script>
+</body>
+</html>

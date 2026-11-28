@@ -1,21 +1,16 @@
 from __future__ import annotations
 
-import logging
 import threading
 import time
-from decimal import Decimal
+from decimal import Decimal, InvalidOperation
+from html import escape
 
 import httpx
 
-from .calculator import format_calc_result
-
-
-logger = logging.getLogger("telegram-group-toolkit")
 OKX_C2C_USDT_CNY_URL = (
     "https://www.okx.com/v3/c2c/tradingOrders/books"
     "?quoteCurrency=cny&baseCurrency=usdt&side=sell&paymentMethod=all&userType=all&showTrade=false"
 )
-OKX_EXCHANGE_RATE_URL = "https://www.okx.com/api/v5/market/exchange-rate"
 OKX_HTTP_HEADERS = {"User-Agent": "Mozilla/5.0", "Accept": "application/json"}
 
 # ★ 抓价是**联网**，而调用它的地方是「收消息的主线程」——
@@ -24,43 +19,87 @@ OKX_HTTP_HEADERS = {"User-Agent": "Mozilla/5.0", "Accept": "application/json"}
 #     · 结果缓存 30 秒：连发几次「bj」不该打三次网络
 FETCH_TIMEOUT = 8.0
 CACHE_TTL = 30.0
+CHOICE_TTL = 120.0
+QUOTE_LIMIT = 10
+PAYMENT_METHODS = {'all': '所有', 'bank': '银行卡', 'aliPay': '支付宝', 'wxPay': '微信'}
+OKX_QUOTE_ICON = '<tg-emoji emoji-id="5361822088401265282">🪙</tg-emoji> '
+SELECTED_METHOD_ICON = '5776375003280838798'
 
-_cache = {"at": 0.0, "value": None}
 _cache_lock = threading.Lock()
+_quote_cache = {}
 
 
-def parse_okx_c2c_usdt_cny_prices(payload: dict, limit: int = 5) -> list[Decimal]:
-    sell_orders = payload.get("data", {}).get("sell", [])
-    if not sell_orders:
-        raise ValueError("empty OKX C2C sell order book")
-    prices: list[Decimal] = []
-    for order in sell_orders:
-        price = order.get("price")
-        if price is None:
+def parse_quotes(payload, method):
+    if payload.get('code') not in (0, '0'):
+        raise ValueError('欧易报价暂不可用')
+    orders = (payload.get('data') or {}).get('sell')
+    if not isinstance(orders, list):
+        raise ValueError('欧易报价返回异常')
+    rows = []
+    for order in orders:
+        if method != 'all' and method not in (order.get('paymentMethods') or []):
             continue
-        prices.append(Decimal(str(price)))
-        if len(prices) >= limit:
-            break
-    if not prices:
-        raise ValueError("missing OKX C2C prices")
-    return prices
+        try:
+            value = Decimal(str(order.get('price')))
+        except InvalidOperation:
+            continue
+        if not value.is_finite() or value <= 0:
+            continue
+        name = ' '.join(str(order.get('nickName') or '').split())[:40] or '商家未署名'
+        rows.append((value, name))
+    return sorted(rows, key=lambda row: row[0])[:QUOTE_LIMIT]
 
 
-def parse_okx_exchange_rate_price(payload: dict) -> Decimal:
-    data = payload.get("data", [])
-    if not data:
-        raise ValueError("empty OKX exchange-rate data")
-    price = data[0].get("usdCny")
-    if price is None:
-        raise ValueError("missing OKX usdCny")
-    return Decimal(str(price))
+def fetch_quotes(method='all', timeout=FETCH_TIMEOUT):
+    if method not in PAYMENT_METHODS:
+        raise ValueError('付款方式无效')
+    with _cache_lock:
+        cached = _quote_cache.get(method)
+        if cached and time.monotonic() - cached[0] < CACHE_TTL:
+            return cached[1]
+    with httpx.Client(timeout=timeout, headers=OKX_HTTP_HEADERS) as client:
+        url = OKX_C2C_USDT_CNY_URL.replace('paymentMethod=all', 'paymentMethod=' + method)
+        response = client.get(url)
+        response.raise_for_status()
+        rows = parse_quotes(response.json(), method)
+    with _cache_lock:
+        _quote_cache[method] = (time.monotonic(), rows)
+    return rows
 
 
-def format_okx_prices(prices: list[Decimal], source: str) -> str:
-    lines = ["欧意USDT/CNY 最新5档"]
-    lines.extend(f"{index}. {format_calc_result(price)}" for index, price in enumerate(prices, start=1))
-    lines.append(f"来源：{source}")
-    return "\n".join(lines)
+def quote_view(rows, method, choose=False, selected=None):
+    label = '所有商家' if method == 'all' else PAYMENT_METHODS[method]
+    title = f'<b>欧易 → {label}卖价 Top10</b>'
+    lines = []
+    for i, (value, name) in enumerate(rows, 1):
+        amount = format(value, 'f')
+        if '.' not in amount:
+            amount += '.00'
+        elif len(amount.rsplit('.', 1)[1]) == 1:
+            amount += '0'
+        quote = f'{i:02d})  {amount}  {name}'
+        mark = ' ←' if i == selected else ''
+        lines.append(f'<code>{escape(quote)}</code>{mark}')
+    body = '\n'.join(lines) if lines else '暂无卖单。'
+    hint = '\n\n请选择第几档。' if choose and rows else ''
+    return f'{title}\n\n{body}{hint}'
+
+
+def quote_keyboard(method, native=False, *, nonce=None, count=0):
+    buttons = []
+    for key, label in PAYMENT_METHODS.items():
+        action = f'ledger:rate:{nonce}:{key}' if nonce else 'ledger:quote:' + key
+        button = dict(text=label, callback_data=action)
+        if key == method:
+            button['style'] = 'success'
+            if native:
+                button['icon_custom_emoji_id'] = SELECTED_METHOD_ICON
+        buttons.append(button)
+    rows = [buttons]
+    if nonce:
+        ranks = [dict(text=f'第{i}档', callback_data=f'ledger:rate:{nonce}:{i}') for i in range(1, count + 1)]
+        rows.extend(ranks[i:i + 5] for i in range(0, count, 5))
+    return {'inline_keyboard': rows}
 
 
 def is_price_command(text: str) -> bool:
@@ -71,38 +110,3 @@ def is_price_command(text: str) -> bool:
 
 def is_realtime_rate_command(text: str) -> bool:
     return text.strip() == "设置实时汇率"
-
-
-def fetch_prices(timeout: float = FETCH_TIMEOUT) -> tuple[list[Decimal], str]:
-    """同步抓一次欧意价。返回 (价格列表, 来源)。
-
-    ★★ 为什么是**同步**的（原来那版是 async 的，一直是死代码）：
-       记账这边的代码从头到尾是同步的，`await` 根本没法往里塞 ——
-       上一版把 async 的函数原样搬过来，结果**没有任何地方能调它**，
-       于是「币价」「设置实时汇率」两个说明书上写着的功能全是废的。
-
-    ★ 先试 C2C 卖单（那才是**真实成交价**，跟换 U 的价对得上）；
-      挂了再退回官方 USD/CNY 汇率（那个只是参考价，会标出来）。
-    ★ 失败**不缓存** —— 下次再问会重新试，不会把一次网络抖动记 30 秒。
-    """
-    now = time.time()
-    with _cache_lock:
-        got = _cache["value"]
-        if got is not None and now - _cache["at"] < CACHE_TTL:
-            return got
-    with httpx.Client(timeout=timeout, headers=OKX_HTTP_HEADERS) as client:
-        try:
-            r = client.get(OKX_C2C_USDT_CNY_URL)
-            r.raise_for_status()
-            got = (parse_okx_c2c_usdt_cny_prices(r.json(), limit=5),
-                   "OKX C2C卖单")
-        except Exception as e:
-            logger.warning("欧意 C2C 抓取失败，退回官方汇率：%s", e)
-            r = client.get(OKX_EXCHANGE_RATE_URL)
-            r.raise_for_status()
-            got = ([parse_okx_exchange_rate_price(r.json())],
-                   "OKX官方USD/CNY汇率")
-    with _cache_lock:
-        _cache["at"] = time.time()
-        _cache["value"] = got
-    return got
