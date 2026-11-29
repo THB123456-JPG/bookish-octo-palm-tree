@@ -1494,7 +1494,7 @@ class LedgerRunner(BaseRunner):
             return
         uid = actor.user_id
         if uid not in self.admins():
-            self.send_html(uid, '只有机器人主人可以使用 /del。')
+            self.send_html(uid, '仅机器人主管理员使用')
             return
         sent = self.send_html(uid, '正在加载可清理的群列表……')
         if not sent:
@@ -1662,7 +1662,7 @@ class LedgerRunner(BaseRunner):
             return
         uid = actor.user_id
         if not self.can_broadcast(uid):
-            self.send_html(uid, '你没有广播权限。')
+            self.send_html(uid, '仅机器人主管理员使用')
             return
         try:
             groups = [dict(r) for r in self.store.list_active_bot_groups()]

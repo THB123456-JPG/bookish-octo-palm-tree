@@ -67,6 +67,15 @@ class LedgerServiceTests(unittest.TestCase):
         self.service.handle({'managed_bot': update})
         return self.manager.bots[-1], update
 
+    def test_contact_support_points_to_requested_account(self):
+        child, _ = self.create(101, 20001)
+        self.service.handle(private(101, text='联系客服'), child['id'])
+        self.assertEqual(self.calls[-1][1]['reply_markup']['inline_keyboard'][0][0]['url'],
+                         'https://t.me/Rebot_No1')
+        self.service.handle(private(101, text='/paysupport'))
+        self.assertEqual(self.calls[-1][1]['reply_markup']['inline_keyboard'][0][0]['url'],
+                         'https://t.me/Rebot_No1')
+
     def test_trial_invites_are_nested_and_replayed_update_does_not_create_another_bot(self):
         first, event = self.create(101, 20001)
         second, _ = self.create(102, 20002, first['id'])

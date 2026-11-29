@@ -7,7 +7,7 @@ from urllib.parse import urlsplit
 
 CONFIG_BUTTON = '⚙️ 配置管理'
 HELP_BUTTON = '📖 使用说明'
-OWNER_ONLY = '配置中心仅对本机器人的拥有者开放。'
+OWNER_ONLY = '仅机器人主管理员使用'
 JOIN_GROUP = '进群记账'
 GROUP_INVITE_RIGHTS = '+'.join((
     'manage_chat', 'change_info', 'delete_messages', 'restrict_members', 'invite_users',
@@ -175,16 +175,9 @@ def keyboard(r, uid):
 
 
 def ledger_keyboard(owner, hub, main, *, native=False):
-    if hub and owner:
-        labels = [[JOIN_GROUP, '使用说明', '配置管理'],
-                  ['群发广播', '消息清理', '监听/查U'],
-                  ['联系客服', '自助续费', '克隆同款']]
-    elif hub:
-        middle = '自助续费' if main else '我的账目'
-        labels = [[JOIN_GROUP, '使用说明', '克隆同款'], ['消息清理', '监听/查U', '联系客服'], [middle]]
-    else:
-        labels = ([[JOIN_GROUP, '使用说明', '配置管理'], ['群发广播', '地址簿', '我的账目']]
-                  if owner else [[JOIN_GROUP, '使用说明', '地址簿'], ['我的账目']])
+    labels = [[JOIN_GROUP, '使用说明', '配置管理'],
+              ['群发广播', '消息清理', '监听/查U'],
+              ['联系客服', '自助续费', '克隆同款']]
     rows = [[ledger_button(label, LEDGER_ICON_NAMES[label], native) for label in row] for row in labels]
     return {'keyboard': rows,
             'resize_keyboard': True, 'is_persistent': True}
@@ -437,6 +430,11 @@ def service_hub(r):
 
 
 def service_link(r, uid, text):
+    if text == '联系运营':
+        buttons = [{'text': '联系 @Rebot_No1', 'url': 'https://t.me/Rebot_No1'}]
+        r.send(uid, '请联系 @Rebot_No1 处理使用或付款问题。',
+               reply_markup={'inline_keyboard': [buttons]})
+        return True
     hub = service_hub(r)
     if not hub:
         return False
@@ -446,11 +444,7 @@ def service_link(r, uid, text):
         else:
             r.send(uid, '当前无法自助续费，请联系运营。')
         return True
-    elif text == '联系运营':
-        buttons = [{'text': '联系运营', 'url': f'https://t.me/{hub}?start=support'}]
-        r.send(uid, '联系运营处理使用或付款问题。', reply_markup={'inline_keyboard': [buttons]})
-    else:
-        send_ledger_ui(r, uid, '克隆服务暂时无法连接，请稍后重试。', reply_markup=keyboard(r, uid))
+    send_ledger_ui(r, uid, '克隆服务暂时无法连接，请稍后重试。', reply_markup=keyboard(r, uid))
     return True
 
 

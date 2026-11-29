@@ -643,8 +643,9 @@ class LedgerService:
                                for plan, (label, _) in PLANS.items())
             self.notify(uid, '用 /price 30d 金额设置。填写 0 暂停对应套餐。\n' + prices)
         elif command in ('/paysupport', '联系运营') or (command == '/start' and arg == 'support'):
-            self.notify(uid, f'付款问题请联系运营 <a href="tg://user?id={self.admin_id}">客服</a>，并提供订单时间。',
-                        api=api, parse_mode='HTML')
+            self.notify(uid, '付款问题请联系 @Rebot_No1，并提供订单时间。', api=api,
+                        reply_markup={'inline_keyboard': [[{'text': '联系 @Rebot_No1',
+                                                           'url': 'https://t.me/Rebot_No1'}]]})
         elif command == '自助续费':
             rows = []
             for bot in self.manager.bots:
